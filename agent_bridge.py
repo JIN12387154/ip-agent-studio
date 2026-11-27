@@ -45,19 +45,21 @@ def serve(target):
         """List open storyboard and character tasks assigned to this client."""
         record_call()
         with s.database() as db:
-            return [s.public_job(j) for j in s.rows(db,"job") if j["target"]==target and j["status"]=="待领取"
+            return [s.public_job(j) for j in s.rows(db,"job") if j["target"]==target and j["status"] in ("待领取","已领取")
+                    and j.get("claimedVia")!="cli"
                     and s.read(db,j["kind"],j["key"])["rev"]==j["rev"]]
 
     @server.tool()
-    def get_assignment(task_id:str) -> dict:
-        """Read the exact script, scene numbers or local image delivery directory for an assignment."""
+    def claim_assignment(task_id:str, model_used:str="") -> dict:
+        """Claim or resume this client's assignment. Report a requested model to enable automatic pickup of image files."""
         record_call()
-        with s.database() as db:
-            job = s.matching_job(db,task_id,target)
-            s.check_rev(s.read(db, job["kind"], job["key"]),job["rev"])
-            if job["kind"] == "ip":
-                (s.INBOX / job["id"]).mkdir(exist_ok=True)
-            return s.brief(job)
+        job, _ = s.claim_job(task_id, target, "mcp", model_used)
+        return s.brief(job)
+
+    @server.tool()
+    def get_assignment(task_id:str) -> dict:
+        """Claim and read an assignment, including the script or the required images and exact delivery directory."""
+        return claim_assignment(task_id)
 
     @server.tool()
     def deliver_storyboard(task_id:str, shots:list[dict], model_used:str="") -> dict:
@@ -67,7 +69,7 @@ def serve(target):
 
     @server.tool()
     def deliver_character(task_id:str, files:dict[str,str], model_used:str="") -> dict:
-        """Deliver four real image filenames from the assignment folder, keyed by front, threequarter, side, back."""
+        """Deliver the requested image filenames from the assignment directory, keyed by front, threequarter, side or back."""
         record_call()
         return s.deliver_character(task_id,target,files,model_used)
 

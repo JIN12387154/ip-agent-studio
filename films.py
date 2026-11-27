@@ -152,7 +152,9 @@ def advance_agents():
             db.execute("BEGIN IMMEDIATE")
             film=s.read(db,"film",key)
             task=s.read(db,"job",film["assignment"])
-            if film.get("planComplete"):
+            if not film.get("planPending") or task["status"]=="已取消":
+                pass
+            elif film.get("planComplete"):
                 film.update(planPending=False,planIssue=False,phase="分镜已交回，准备渲染小样",updated=time.time())
                 s.put(db,"film",film)
                 ready=True

@@ -44,6 +44,7 @@ AGENTS = {"google": "Google Antigravity", "workbuddy": "WorkBuddy", "doubao": "�
 AGENTS.update({"codex":"OpenAI Codex","claude":"Claude Code","gemini":"Gemini CLI","cursor":"Cursor","copilot":"GitHub Copilot",
                "openai":"OpenAI API","deepseek":"DeepSeek API","qwen":"通义千问 API","localapi":"本地模型 API","customapi":"自定义兼容 API"})
 MOTIONS = ["enter","focus","compare","recap"]
+OPEN_JOBS = ("待领取", "已领取", "提交中", "待核对")
 SAMPLE_TEXT = "为什么竖屏素材导出后，两边会有黑边？先打开项目设置，看画布是不是横屏。把画布改成九比十六，再检查画面边缘。"
 
 
@@ -86,6 +87,11 @@ def initialize():
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, body TEXT NOT NULL, updated REAL, PRIMARY KEY (kind,id))")
         db.execute("CREATE INDEX IF NOT EXISTS by_kind_updated ON records(kind,updated DESC)")
+        # Old clients can still be connected during an in-place desktop upgrade.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS keep_cancelled_job
+            BEFORE UPDATE ON records WHEN OLD.kind='job' AND json_extract(OLD.body,'$.status')='已取消'
+            AND json_extract(NEW.body,'$.status')!='已取消'
+            BEGIN SELECT RAISE(ABORT,'assignment cancelled'); END""")
         sample = {"id": "xiaojing", "name": "小镜", "bio": "帮第一次剪视频的人解决一个具体问题。", "tone": "亲切、直截了当",
                   "look": "圆框眼镜、短黑发、米白上衣，讲重点时用右手指向画面。", "views": {"front": "/assets/host.webp"}, "rev": 1}
         db.execute("INSERT OR IGNORE INTO records VALUES ('ip',?,?,?)", (sample["id"], packed(sample), 0))
@@ -277,7 +283,7 @@ def queue(kind, key, target, mode="queue", model="", film_id=None):
             same_assignment = (job["kind"] == kind and job["key"] == key and job["rev"] == item["rev"]
                                and job["target"] == target and job.get("mode","queue") == mode
                                and job.get("model","") == model and job.get("filmId") == film_id)
-            if same_assignment and job["status"] in ("待领取","提交中","已交回","待核对"):
+            if same_assignment and job["status"] in (*OPEN_JOBS, "已交回"):
                 return job
         task = put(db, "job", {"id": uid(), "kind": kind, "key": key, "rev": item["rev"], "target": target, "model":model, "filmId":film_id,
             "title": item.get("title") or item["name"], "mode":mode, "status": "提交中" if mode=="direct" else "待领取",
@@ -297,6 +303,64 @@ def public_job(job):
     return {k:v for k,v in job.items() if k != "snapshot"}
 
 
+def job_list(db):
+    result = []
+    for job in rows(db, "job"):
+        out = public_job(job)
+        out["canCancel"] = job["status"] in OPEN_JOBS
+        if out["canCancel"] and read(db, job["kind"], job["key"])["rev"] != job["rev"]:
+            out["status"] = "原版本已更新"
+        result.append(out)
+    return result
+
+
+def requested_slots(ip):
+    missing = [slot for slot in SLOTS if not ip["views"].get(slot)]
+    return missing or [slot for slot in SLOTS if slot != "front"]
+
+
+def claim_job(key, target, via, model_used="", retry=False):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = matching_job(db, key, target)
+        restart = retry and job.get("claimedVia")=="cli" and job["status"]=="待核对"
+        if job.get("mode", "queue") != "queue" or (job["status"] not in ("待领取", "已领取") and not restart):
+            raise ValueError("这项任务当前无法领取。")
+        check_rev(read(db, job["kind"], job["key"]), job["rev"])
+        if job["kind"] == "ip":
+            (INBOX/job["id"]).mkdir(exist_ok=True)
+        first = job["status"] == "待领取" or restart
+        if not first and job.get("claimedVia") == "cli" and via != "cli":
+            raise ValueError("工作台已启动该 Agent。可在当前任务中查看进度。")
+        if model_used:
+            job["reportedModel"] = reported_model(job, model_used)
+        if first:
+            job.update(status="已领取", claimed=time.time(), claimedVia=via, note="")
+        elif via == "mcp" and job.get("claimedVia") == "handoff":
+            job["claimedVia"] = via
+        put(db, "job", job)
+        return job, first
+
+
+def cancel_job(data):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = read(db, "job", data.get("id"))
+        if job["status"] == "已取消":
+            return public_job(job)
+        if job["status"] not in OPEN_JOBS:
+            raise ValueError("任务已经结束，请查看最新结果。")
+        job.update(status="已取消", cancelled=time.time(), note="")
+        put(db, "job", job)
+        if job.get("filmId"):
+            film = read(db, "film", job["filmId"])
+            if film.get("assignment") == job["id"] and film.get("planPending"):
+                film.update(state="sample_failed", planPending=False, planIssue=False,
+                            phase="分镜委托已取消", error="可以重新制作这版小样。", updated=time.time())
+                put(db, "film", film)
+        return public_job(job)
+
+
 def brief(job):
     item = job["snapshot"]
     model_note = (" 用户指定模型 "+job["model"]+"，请在客户端选择该型号，交回时填写 model_used。"
@@ -304,8 +368,8 @@ def brief(job):
     if job["kind"] == "ip":
         return {"task": public_job(job), "name": item["name"], "description": item["look"], "persona": item["bio"],
                 "masterImage": str((APP/"web"/item["views"]["front"].lstrip("/")) if item["views"].get("front") in BUILTIN_VIEWS else (MEDIA / Path(item["views"]["front"]).name)) if item["views"].get("front") else None,
-                "deliverTo": str(INBOX / job["id"]), "requestedViews": SLOTS,
-                "instruction":"按外观描述及已有母图制作角色设定。将四份实际图片保存到 deliverTo，调用 deliver_character 交回文件名。"+model_note}
+                "deliverTo": str(INBOX / job["id"]), "requestedViews": {k:SLOTS[k] for k in requested_slots(item)},
+                "instruction":"按母图和外观说明绘制 requestedViews 中每个角度。将图片写入 deliverTo，使用视角键作文件名（如 side.png），工作台会自动收图。也可直接调用 deliver_character 交回文件映射。"+model_note}
     return {"task": public_job(job), "role": item["host"]["name"], "persona": item["host"]["bio"],
             "template": item["template"], "aspect": item["aspect"],
             "shots": [{"index":i, "text":s["text"], "start":s["start"], "end":s["end"]} for i,s in enumerate(item["shots"])],
@@ -353,7 +417,7 @@ def deliver_shots(key, target, changes, model_used=""):
         job = matching_job(db, key, target, "draft")
         if job["status"] == "已交回":
             return public_job(job)
-        if job["status"] not in ("待领取", "提交中"):
+        if job["status"] not in ("待领取", "已领取", "提交中"):
             raise ValueError("任务已结束。")
         model_used=reported_model(job,model_used)
         draft = read(db, "draft", job["key"])
@@ -385,23 +449,37 @@ def normalize_image(source):
     return "/media/"+name
 
 
-def deliver_character(key, target, files, model_used=""):
+def deliver_character(key, target, files, model_used="", attempt=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         job = matching_job(db, key, target, "ip")
         if job["status"] == "已交回":
             return public_job(job)
+        if job["status"] not in ("待领取", "已领取", "提交中"):
+            raise ValueError("这项角色任务已经结束。")
+        if attempt is not None and attempt!=job.get("claimed"):
+            raise ValueError("此领取记录已由后续制作接替。")
         model_used=reported_model(job,model_used)
         ip = read(db,"ip",job["key"])
         check_rev(ip,job["rev"])
-        if not isinstance(files,dict) or set(files) != set(SLOTS):
-            raise ValueError("请按四个视角交付图片。")
+        required=requested_slots(job["snapshot"])
+        if not isinstance(files,dict) or not set(required)<=files.keys()<=SLOTS.keys():
+            raise ValueError("请交回本次要求的所有视角图。")
         paths = {}
-        for slot, name in files.items():
+        for slot in required:
+            name=files[slot]
             root = (INBOX / job["id"]).resolve()
             path = (root / string(name,"文件名",120)).resolve()
             if path.parent != root or not path.is_file() or path.suffix.lower() not in {".jpg",".jpeg",".png",".webp"} or path.stat().st_size > 16_000_000:
                 raise ValueError("请将每张图片放进本次任务的交付目录。")
             paths[slot] = path
-        ip["views"] = {k:normalize_image(v) for k,v in paths.items()}
-        return finish_job(db,job,ip,model_used)
+        saved = {}
+        try:
+            for slot, path in paths.items():
+                saved[slot]=normalize_image(path)
+            ip["views"] = {**ip["views"], **saved}
+            return finish_job(db,job,ip,model_used)
+        except Exception:
+            for url in saved.values():
+                (MEDIA/Path(url).name).unlink(missing_ok=True)
+            raise

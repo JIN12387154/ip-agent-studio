@@ -92,7 +92,7 @@ async function loadModelField(scope, target, mode, refresh = false) {
       const selected = saved ? clientModelValue : "";
       options = option("", "跟随客户端当前模型", selected) + option(clientModelValue, "指定客户端模型…", selected);
       extra = `<input id="${scope}-model-id" aria-label="指定客户端模型标识" maxlength="180" placeholder="填写客户端显示的准确型号" value="${esc(saved)}" ${saved ? "" : "hidden"}>`;
-      help.textContent = scope === "build" ? "在客户端里选择型号并领取委托。镜头安排交回后会自动制作小样。" : "在客户端里选择型号并领取委托，交回时可以回报实际型号。";
+      help.textContent = scope === "character" ? "在客户端领取任务，生成的图片会自动进入角色素材。" : scope === "build" ? "在客户端里选择型号并领取委托。镜头安排交回后会自动制作小样。" : "在客户端里选择型号并领取委托，交回时可以回报实际型号。";
     } else {
       const selected = saved || result.default;
       const found = result.models.some(m => m.id === selected);
@@ -103,7 +103,7 @@ async function loadModelField(scope, target, mode, refresh = false) {
       } else {
         const localApi = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)/i.test(state.agents[target]?.base || "");
         const usage = localApi ? "由本机接口处理。" : "使用该账户额度。";
-        help.innerHTML = `${esc(result.source)}。制作时将本期文字交给该模型安排镜头，${usage} ${reload}`;
+        help.innerHTML = scope==="character" ? `通过本机 CLI 启动所选 Agent，使用角色设定及母图制作视图。${reload}` : `${esc(result.source)}。制作时将本期文字交给该模型安排镜头，${usage} ${reload}`;
       }
     }
     box.innerHTML = `<label>模型<select id="${selectId}">${options}</select></label>${extra}`;

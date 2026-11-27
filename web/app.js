@@ -124,7 +124,7 @@ function filmTone(st) {
 function jobTone(st) {
   if (/已完成|已交回|已更新/.test(st)) return "ok";
   if (/待核对|失败/.test(st)) return "error";
-  if (/提交中|进行中/.test(st)) return "running";
+  if (/提交中|进行中|已领取/.test(st)) return "running";
   if (/待领取/.test(st)) return "ready";
   return "idle";
 }
@@ -544,8 +544,17 @@ function captureBuild() {
 // IP 角色页 (#ip)
 // ==========================================================================
 
+function viewTiles(ip) {
+  return Object.entries(slotNames).map(([k,n])=>
+    `<div class="view-tile ${ip.views[k]?"filled":""}" data-view="${k}">
+      ${ip.views[k]?`<img src="${esc(ip.views[k])}" alt="${n}">`:'<span class="void">待补图</span>'}
+      <p>${n}</p><label class="file">${ip.views[k]?"更换图片":"导入图片"}<input type="file" accept="image/png,image/jpeg,image/webp" data-slot="${k}"></label></div>`).join("");
+}
+
 function profileForm() {
   const ip = ipEdit;
+  const saved=state.ips.find(x=>x.id===ip.id);
+  if (saved?.rev===ip.rev || roleBase?.id!==ip.id) roleBase=saved?structuredClone(saved):null;
   const filledCount = Object.keys(slotNames).filter(k => Boolean(ip.views[k])).length;
   const pct = Math.round((filledCount / 4) * 100);
   const portrait = ip.views.front
@@ -555,13 +564,13 @@ function profileForm() {
   return `<div class="panel pad form">
     <div class="profile">
       <div class="portrait-card">
-        ${portrait}
+        <div id="ip-portrait">${portrait}</div>
         <div>
           <div class="portrait-meta">
             <span>四视图完整度</span>
-            <strong class="mono">${filledCount} / 4</strong>
+            <strong class="mono" id="ip-view-count">${filledCount} / 4</strong>
           </div>
-          <div class="progress-bar" style="margin-top:6px"><i style="width:${pct}%"></i></div>
+          <div class="progress-bar" style="margin-top:6px"><i id="ip-view-progress" style="width:${pct}%"></i></div>
         </div>
       </div>
       <div class="form">
@@ -574,20 +583,16 @@ function profileForm() {
       </div>
     </div>
     <div class="field" style="margin-top:4px">
-      <div class="field-head"><span>角色四视图素材</span><span class="small">正面母图用于视频出镜，其余角度可供 Agent 拓展使用</span></div>
-      <div class="views">${Object.entries(slotNames).map(([k, n]) =>
-        `<div class="view-tile ${ip.views[k] ? "filled" : ""}">
-          ${ip.views[k] ? `<img src="${esc(ip.views[k])}" alt="${n}">` : `<span class="void">待补图</span>`}
-          <p>${n}</p>
-          <label class="file">${ip.views[k] ? "更换图片" : "导入图片"}<input type="file" accept="image/png,image/jpeg,image/webp" data-slot="${k}"></label>
-        </div>`
-      ).join("")}</div>
+      <div class="field-head"><span>角色四视图素材</span><span class="small">生成的视图将自动填入对应位置</span></div>
+      <div class="views" id="ip-view-tiles">${viewTiles(ip)}</div>
     </div>
     <p class="form-error" id="page-error" role="alert"></p>
     <div class="actions">
       ${act("save-ip", "保存角色档案", "btn primary", "", "check")}
-      ${act("character-task", "交给 Agent 制作四视图", "btn", "", "plug")}
+      ${act("character-task", filledCount===4?"重新制作视图":"制作四视图", "btn", "", "plug")}
+      ${characterSettings()}
     </div>
+    <div id="role-taskbar">${taskPanel(state.jobs.filter(j=>j.kind==="ip" && j.key===ip.id),true)}</div>
   </div>`;
 }
 
@@ -677,26 +682,6 @@ function library() {
 // Agent 与 API 页 (#agents)
 // ==========================================================================
 
-function jobsList() {
-  if (!state.jobs.length) {
-    return `<div class="empty">还没有委托任务。在「IP 角色」页可委托制作四视图，在「镜头编辑」页可委托 Agent 编排分镜动作。</div>`;
-  }
-  return `<div class="list">${state.jobs.map(j =>
-    `<div class="list-row">
-      <div class="grow">
-        <b>${esc(j.title)}</b>
-        <small>${esc(plannerName(j))} · ${j.kind === "ip" ? "角色四视图" : "逐镜动作"} · v${j.rev} · ${timestamp(j.created)}</small>
-        ${j.note ? `<small>${esc(j.note)}</small>` : ""}
-      </div>
-      <div class="list-right">
-        <span class="state ${jobTone(j.status)}">${esc(j.status)}</span>
-        ${j.status === "待核对" ? act("retry-modal", "核对后重试", "btn sm", j.id) : ""}
-        ${j.kind === "draft" ? link("draft/" + j.key, "看草稿", "btn sm") : act("open-ip", "看角色", "btn sm", j.key)}
-      </div>
-    </div>`
-  ).join("")}</div>`;
-}
-
 function agents() {
   const test = state.tests.find(t => t.id === "stdio");
   const clientsOk = clientOrder.filter(k => agentStatus(k).tone === "ok").length;
@@ -731,10 +716,7 @@ function agents() {
       <div class="section-head"><h2>模型与智能体 API</h2>${act("provider", "添加自定义 API", "textlink", "customapi", "plus")}</div>
       <div class="list">${apiOrder.map(line).join("")}</div>
     </section>` +
-    `<section class="section">
-      <div class="section-head"><h2>委托任务</h2>${act("refresh", "刷新回执", "textlink", "", "refresh")}</div>
-      <div id="jobs-list">${jobsList()}</div>
-    </section>`;
+    `<section class="section" id="jobs-list">${taskPanel(state.jobs)}</section>`;
 }
 
 function providerDialog(k) {
@@ -1017,7 +999,10 @@ function reviewView() {
 
   let primaryControls = "";
   let secondaryControls = "";
-  if (f.planPending) secondaryControls += link("agents", "查看模型委托", "btn");
+  if (f.planPending) {
+    secondaryControls += link("agents", "查看模型委托", "btn");
+    if (f.assignment && !f.planComplete) secondaryControls += act("cancel-task","取消委托","textlink",f.assignment);
+  }
   if (!full && f.sampleUrl && f.current && !working) {
     primaryControls += act("approve-film", bad ? "按已确认小样重试全片" : "确认小样，生成全片", "btn primary", "", "check");
   }
@@ -1077,19 +1062,16 @@ function watchFilm(key, turn) {
 // 委托弹窗与路由渲染
 // ==========================================================================
 
-function assignDialog(kind, key) {
-  modal(kind === "ip" ? "委托制作角色四视图" : "委托 Agent 排分镜",
+function assignDialog(key) {
+  modal("委托 Agent 排分镜",
     `<div class="stack">
-      <p class="small">${kind === "ip"
-        ? "Agent 将收到此角色的外观说明和母图位置，制作正面、侧面、背面和四分之三侧面。"
-        : "Agent 将收到本期台词、时码、角色信息和模板，交回每一镜的动作与站位。"}</p>
+      <p class="small">Agent 将收到本期台词、时码、角色信息和模板，交回每一镜的动作与站位。</p>
       <label class="field">执行端<select id="assign-target">${Object.keys(providers)
-        .filter(k => kind !== "ip" || (k !== "doubao" && !apiPresets[k]))
         .map(k => option(k, providers[k].full, "google")).join("")}</select></label>
       <label class="field" id="mode-row">委托方式<select id="assign-mode"><option value="direct">立即调用 CLI</option><option value="queue">在客户端通过 MCP 领取</option></select></label>
       <div id="assign-model-box" aria-live="polite"></div><div id="assign-model-help" class="small"></div>
       <div id="assign-info" class="notice"></div>
-      <div class="actions">${act("send-task", "", "btn primary", kind + "/" + key)}${act("close", "取消", "btn")}</div>
+      <div class="actions">${act("send-task", "", "btn primary", "draft/" + key)}${act("close", "取消", "btn")}</div>
     </div>`);
   assignInfo();
 }
@@ -1115,6 +1097,7 @@ function assignInfo() {
 async function render() {
   const turn = ++routeTurn;
   clearTimeout(filmTimer);
+  clearTimeout(taskTimer);
   stop(); audio = null; closeModal();
   const [requested, key] = route().split("/");
   let area = requested;
@@ -1149,6 +1132,11 @@ async function render() {
       history.replaceState(null, "", "#create");
     }
     shell(area, pages[area]());
+    if (area==="agents" && key==="tasks") {
+      $("all-task-details").open=true;
+      requestAnimationFrame(()=>$("all-task-details")?.scrollIntoView({block:"nearest"}));
+    }
+    if (area==="ip" || area==="agents") watchTasks(turn);
     if (area === "create") loadModelField("build", build.plannerTarget, state.agents[build.plannerTarget]?.planMode || "local");
   }
   window.scrollTo(0, 0);
@@ -1273,12 +1261,34 @@ async function action(name, value, el) {
   if (name === "save-ip" || name === "character-task") {
     captureIp();
     if (!ipEdit.name.trim()) throw Error("请先填写角色名。");
-    if (name === "character-task" && !ipEdit.look.trim()) throw Error("请描述希望生成的角色长相和服装。");
+    const artist=name==="character-task"?characterRoute():null;
+    if (artist && !ipEdit.look.trim() && !ipEdit.views.front) throw Error("请导入母图或描述角色外观。");
     const out = await api("/api/ip", ipEdit);
-    ipEdit = structuredClone(out); currentIp = out.id; await refresh(); await render();
-    if (name === "character-task") assignDialog("ip", out.id); else note("角色档案已保存到本机");
+    const scroll=window.scrollY;
+    ipEdit = structuredClone(out); currentIp = out.id;
+    if (artist) {
+      const job=await api("/api/character/start",{id:out.id,...artist});
+      expandedRoles.add(out.id);
+      await refresh();
+      ipEdit=structuredClone(state.ips.find(x=>x.id===out.id)||out);
+      await render();
+      window.scrollTo(0,scroll);
+      $("role-task-details")?.scrollIntoView({block:"nearest"});
+      if (job.status==="待领取") handoff(job);
+    } else { await refresh(); await render(); window.scrollTo(0,scroll); note("角色档案已保存到本机"); }
     return;
   }
+  if (name==="claim-task" || name==="retry-character" || name==="client-character") {
+    const job=await api("/api/task/claim",{id:value,retry:name!=="claim-task",client:name==="client-character"});
+    await refreshTasks();
+    if (job.claimedVia!=="cli") handoff(job);
+    return;
+  }
+  if (name==="cancel-task") {
+    await api("/api/task/cancel",{id:value}); await refreshTasks(); note("这条任务已取消"); return;
+  }
+  if (name==="task-handoff") { handoff(state.jobs.find(j=>j.id===value)); return; }
+  if (name==="copy-task") { await navigator.clipboard.writeText($("task-instruction").value); note("已复制领取指令"); return; }
   if (name === "filter-library") { libraryFilter = value; await render(); return; }
   if (name === "provider") { providerDialog(value); return; }
   if (name === "auto-connect") {
@@ -1351,7 +1361,7 @@ async function action(name, value, el) {
     await refresh(); shell("draft", editorView()); shotForm(); paintStage(true); paintTime();
     note("已保存这一镜 · v" + draft.rev); return;
   }
-  if (name === "assign") { stop(); playLabel(); assignDialog("draft", draft.id); return; }
+  if (name === "assign") { stop(); playLabel(); assignDialog(draft.id); return; }
   if (name === "send-task") {
     const [kind, id] = value.split("/"), target = $("assign-target").value;
     const mode = target === "doubao" || apiPresets[target] ? "direct" : (target === "google" || target === "codex") && kind === "draft" ? $("assign-mode").value : "queue";
@@ -1360,7 +1370,7 @@ async function action(name, value, el) {
     }
     const planner = readPlanner("assign");
     const result = await api("/api/queue", { kind, id, target, mode, model:planner.model, confirmed: mode === "direct" });
-    await refresh(); go("agents"); note("任务状态 · " + result.status); return;
+    await refresh(); go("agents/tasks"); note("任务状态 · " + result.status); return;
   }
   if (name === "series-modal") {
     modal("存为固定栏目", `<div class="form"><label>栏目名<input id="series-name" maxlength="45" placeholder="例如：剪辑急救室"></label><p class="small">保留本集的主持人、画面模板与画幅，下一集直接换口播内容。</p><div class="actions">${act("save-series", "保存栏目", "btn primary")}${act("close", "取消", "btn")}</div></div>`);
@@ -1402,7 +1412,8 @@ document.addEventListener("change", async e => {
     await loadModelField("build",el.value,state.agents[el.value]?.planMode || "local");
     return;
   }
-  if (el.id === "build-model" || el.id === "assign-model") {
+  if (el.id==="character-target") { await setCharacterModel(); return; }
+  if (el.id === "build-model" || el.id === "assign-model" || el.id === "character-model") {
     modelChanged(el.id.split("-")[0], true);
     return;
   }
@@ -1459,7 +1470,7 @@ document.addEventListener("drop", async e => {
 
 document.addEventListener("input", e => {
   const id = e.target.id;
-  if (id === "build-model-id" || id === "assign-model-id") {
+  if (id === "build-model-id" || id === "assign-model-id" || id === "character-model-id") {
     modelChanged(id.split("-")[0], true);
     return;
   }
@@ -1485,11 +1496,18 @@ document.addEventListener("input", e => {
 });
 
 window.addEventListener("hashchange", () => { captureBuild(); captureIp(); render(); });
+document.addEventListener("toggle",e=>{
+  if (!e.target.isConnected) return;
+  if (e.target.id==="character-settings" && e.target.open && !$("character-model-box").dataset.target) setCharacterModel();
+  if (e.target.id==="role-task-details" && ipEdit?.id) {
+    if (e.target.open) expandedRoles.add(ipEdit.id); else expandedRoles.delete(ipEdit.id);
+  }
+},true);
 
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 4) {
+    if ((state.apiVersion || 0) < 5) {
       const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
       if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
         location.replace(upgraded + location.search + location.hash);
@@ -1497,7 +1515,7 @@ async function boot() {
       }
       throw Error("请双击项目里的「打开工作台.cmd」载入新版。");
     }
-    await Promise.all(["/model-picker.js","/shot-motion.js","/paper-stage.js"].map(src => new Promise((resolve, reject) => {
+    await Promise.all(["/model-picker.js","/shot-motion.js","/paper-stage.js","/task-panel.js"].map(src => new Promise((resolve, reject) => {
       const script = document.createElement("script");
       script.src = src;
       script.onload = resolve;

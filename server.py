@@ -24,9 +24,10 @@ import connections as con
 import films
 import model_catalog as models
 import shot_direction
+import character_jobs
 
 WEB = s.APP / "web"
-API_VERSION = 4
+API_VERSION = 5
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -55,15 +56,11 @@ def get_state():
     agents={**con.states(CONFIG_ROOT),"doubao":{"configured":bool(ark["key"] and ark["bot"]),"bot":ark["bot"]}}
     for target,info in agents.items():
         info["planMode"]=production_mode(target)
+        info["autoCharacter"]=character_jobs.available(target)
     with s.database() as db:
         drafts = [{k:d[k] for k in ("id","ip","title","template","aspect","series","updated","rev","by")} | {"count":len(d["shots"])}
                   for d in s.rows(db,"draft")]
-        jobs = []
-        for j in s.rows(db,"job"):
-            out = s.public_job(j)
-            if j["status"] in ("待领取","提交中") and s.read(db,j["kind"],j["key"])["rev"] != j["rev"]:
-                out["status"] = "原版本已更新"
-            jobs.append(out)
+        jobs = s.job_list(db)
         outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","state","phase","updated")} for j in s.rows(db,"film")]
         return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
                 "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
@@ -178,6 +175,9 @@ def codex_text(job):
 
 def direct_request(job,key,bot):
     target=job["target"]
+    with s.database() as db:
+        if s.read(db,"job",job["id"])["status"]!="提交中":
+            return
     try:
         if target=="google":
             raw=google_text(job)
@@ -204,9 +204,11 @@ def direct_request(job,key,bot):
     except Exception:
         note = "接收任务时出现异常。请检查执行端任务状态。"
     with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
         pending = s.read(db,"job",job["id"])
-        pending.update({"status":"待核对","note":note})
-        s.put(db,"job",pending)
+        if pending["status"]=="提交中":
+            pending.update({"status":"待核对","note":note})
+            s.put(db,"job",pending)
 
 
 def production_mode(target):
@@ -262,7 +264,7 @@ def dispatch(data,film_id=None):
             with s.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 job = s.read(db,"job",job["id"])
-                if not job.get("started"):
+                if job["status"]=="提交中" and not job.get("started"):
                     job["started"]=time.time()
                     s.put(db,"job",job)
                     threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
@@ -289,6 +291,23 @@ def retry_job(data):
             job.update({"status":"提交中","started":time.time(),"note":""})
             s.put(db,"job",job)
         threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+    return s.public_job(job)
+
+
+def start_character(data):
+    target=s.enum(data.get("target"),s.AGENTS,"角色制作 Agent")
+    if target not in {*CONFIG,"other"}:
+        raise ValueError("请选择能制作角色图的客户端。")
+    if not character_jobs.available(target):
+        check_connection(target,"queue")
+    model=data.get("model","")
+    if model and character_jobs.available(target):
+        model=models.resolve(target,"direct",model)
+    else:
+        model=models.resolve(target,"queue",model)
+    job=s.queue("ip",data.get("id"),target,"queue",model)
+    if job["status"]=="待领取" and character_jobs.available(target):
+        return character_jobs.claim(job["id"])
     return s.public_job(job)
 
 
@@ -366,6 +385,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path=="/api/state":
                 self.send_json(get_state())
+            elif path=="/api/tasks":
+                key=parse_qs(urlsplit(self.path).query).get("ip",[""])[0]
+                with s.database() as db:
+                    self.send_json({"jobs":s.job_list(db),"ip":s.read(db,"ip",key) if key else None})
             elif path=="/api/models":
                 query=parse_qs(urlsplit(self.path).query)
                 target=s.enum(query.get("target",[""])[0],s.AGENTS,"Agent")
@@ -396,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ("/api/examples/paper","/api/examples/recording-headroom","/api/examples/return-receipt"):
                 name="recording-headroom" if path=="/api/examples/paper" else Path(path).name
                 self.send_json(json.loads((s.APP/"examples"/(name+".json")).read_text(encoding="utf-8")))
-            elif path in ("/","/index.html","/style.css","/model-picker.js","/shot-motion.js","/shot-motion.css","/paper-stage.js","/app.js") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
+            elif path in ("/","/index.html","/style.css","/model-picker.js","/shot-motion.js","/shot-motion.css","/paper-stage.js","/task-panel.js","/app.js") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
                 self.file(WEB / (path.lstrip("/") or "index.html"))
             else:
                 self.send_error(404)
@@ -465,6 +488,8 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/film/start":start_film,"/api/film/approve":films.approve,
                     "/api/film/retry":lambda d:films.retry(d,asr,dispatch),
                     "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
+                    "/api/character/start":start_character, "/api/task/cancel":s.cancel_job,
+                    "/api/task/claim":lambda d:character_jobs.claim(d.get("id"),d.get("retry") is True,d.get("client") is True),
                     "/api/config":lambda d:install_config(d.get("target")), "/api/probe":lambda d:run_probe(),
                     "/api/asr":lambda d:asr(d.get("id"))}
                 if url.path not in actions:
@@ -487,6 +512,7 @@ class StudioServer(ThreadingHTTPServer):
             self.next_agent_check=now+1.0
             try:
                 films.advance_agents()
+                character_jobs.scan_inboxes()
             except sqlite3.OperationalError:
                 # A client can hold the write lock briefly while delivering a plan.
                 pass
@@ -516,6 +542,9 @@ def main(open_browser=False,port=0):
         films.recover()
         with s.database() as db:
             for job in s.rows(db,"job"):
+                if job["status"]=="已领取" and job.get("claimedVia")=="cli":
+                    job.update(status="待核对",note="工作台上次退出时出图仍在进行，可核对后重试。")
+                    s.put(db,"job",job)
                 if job["status"]=="提交中":
                     job.update({"status":"待核对","note":"上次服务关闭前未收到完整回执，请先核对执行端。"})
                     s.put(db,"job",job)

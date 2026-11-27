@@ -1337,6 +1337,32 @@ button.list-row:hover {
   flex: none;
 }
 
+#role-taskbar:empty { display: none; }
+.task-panel { border-top: 1px solid var(--line); font-size: 13px; }
+.task-panel > summary, .character-settings > summary {
+  width: fit-content; cursor: pointer; color: var(--quiet); padding: 7px 2px; font-weight: 600;
+}
+.task-panel > summary small { margin-left: 10px; color: var(--mute); font-weight: 400; }
+.all-tasks { max-width: 100%; }
+.task-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 9px 2px; border-top: 1px solid var(--line); }
+.task-line .grow { min-width: 120px; overflow-wrap: anywhere; }
+.task-line .grow small { display: block; color: var(--quiet); font-size: 12px; }
+.task-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
+.task-cancel { color: var(--quiet); }
+.task-cancel:hover { color: var(--err-ink); }
+.task-empty { padding: 6px 0; }
+.task-instruction { display: grid; gap: 8px; padding: 10px 0; overflow-wrap: anywhere; }
+.task-instruction button { justify-self: start; }
+.character-settings { position: relative; font-size: 13px; }
+.character-fields { position: absolute; z-index: 3; top: 100%; left: 0; width: min(290px,80vw);
+  display: grid; gap: 8px; padding: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-sm);
+  box-shadow: 0 4px 16px #142a2019; }
+@media (max-width: 680px) {
+  .character-settings { flex-basis: 100%; }
+  .character-fields { position: static; width: 100%; }
+  .task-controls { max-width: 100%; }
+}
+
 .row-arrow {
   color: var(--mute);
   transition: transform 0.15s var(--ease), color 0.15s var(--ease);

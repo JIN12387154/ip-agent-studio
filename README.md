@@ -37,6 +37,10 @@
 
 ## 连接 Agent 与 API
 
+在「IP 角色」页选择制作 Agent，点「制作四视图」。素材下方会展开该角色的任务。已安装 CLI 的 Codex 和 Google Antigravity 会自动领取，使用所选账户、角色设定和母图出图。已有母图会保留，新视图校验通过后自动填入对应位置。出图需要该客户端具有可用的图像生成能力。
+
+通过项目 MCP 连接的客户端，在任务旁点「领取任务」可取得这一单的指令。客户端也可直接调用 `claim_assignment` 或 `get_assignment`。按任务给出的目录和视角文件名保存图片，或调用 `deliver_character` 交回。角色页会自动更新。任务下方与「Agent 与 API → 委托任务」都支持取消尚未完成的委托。取消后，工作台拒收这单的后续结果；已经提交给外部服务的计算由该服务管理。
+
 在左侧打开「Agent 与 API」，点「一键连接 Agent 和 API」。工作台识别本机已安装的已知客户端，为支持的客户端合并项目配置，再检查本地 MCP 和已有模型接口。在相应客户端中打开本目录，按首次加载提示启用。连接结果分别显示配置状态、接口响应与实际任务回执。
 
 在制作页的「制作 Agent」选择已接入端，再选「模型」。也可以从连接列表的「选模型」直接进入。Codex 和 Antigravity 从本机 CLI 读取型号，兼容 API 读取自己的模型列表，豆包显示已绑定的方舟智能体。浏览器按 Agent 记住上次选择，每个项目和委托单独记录本次使用的型号。选择「本机模板」可直接使用工作台的自动编排。
@@ -45,7 +49,7 @@
 
 | 入口 | 使用方式 |
 | --- | --- |
-| OpenAI Codex、Google Antigravity | 通过本机 CLI 直接提交文字分镜，或通过项目 MCP 领取任务。 |
+| OpenAI Codex、Google Antigravity | 通过本机 CLI 自动制作角色视图或编排文字分镜，也可通过项目 MCP 领取任务。 |
 | Claude Code、Cursor、Gemini CLI、WorkBuddy、GitHub Copilot（VS Code） | 通过各客户端的项目 MCP 配置接入并交回任务。其他支持 stdio MCP 的客户端可以复制通用配置。 |
 | 豆包 | 使用火山方舟 Bot API，读取 ARK_BOT_ID 和 ARK_API_KEY，亦可在连接页填写。 |
 | OpenAI、DeepSeek、通义千问 | 读取服务进程可用的 OPENAI_API_KEY、DEEPSEEK_API_KEY 或 DASHSCOPE_API_KEY 及对应模型设置。 |
