@@ -13,6 +13,8 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 
 import studio as s
+import shot_direction
+import voice_activity
 
 ROOT = s.DATA / "films"
 POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ip-film")
@@ -178,7 +180,7 @@ def run(cmd,folder,env=None,timeout=300):
 
 
 def audio_plan(draft,folder):
-    shots=[dict(sh) for sh in draft["shots"]]
+    shots=[dict(shot_direction.ensure(sh)) for sh in draft["shots"]]
     wav=folder/"voice.wav"
     if draft["source"]=="text":
         (folder/"speech.json").write_text(s.packed([sh["text"] for sh in shots]),encoding="utf-8-sig")
@@ -213,8 +215,10 @@ def materials(job,folder):
     front=draft["host"]["views"].get("front")
     if not front:
         raise ValueError("这个版本缺少主持人母图，请选择已有形象的角色制作。")
-    host=s.APP/"web/assets/host.webp" if front=="/assets/host.webp" else s.MEDIA/Path(s.check_view(front)).name
+    host=s.APP/"web"/front.lstrip("/") if front in s.BUILTIN_VIEWS else s.MEDIA/Path(s.check_view(front)).name
     shutil.copy2(host,folder/"host.webp")
+    for asset in ("shot-motion.js","shot-motion.css","paper-stage.js"):
+        shutil.copy2(s.APP/"web"/asset,folder/asset)
     modules=s.APP/"node_modules"
     shutil.copy2(modules/"gsap/dist/gsap.min.js",folder/"gsap.min.js")
     package=s.PAPER_PACKAGE
@@ -222,12 +226,16 @@ def materials(job,folder):
     if not font.is_file():
         font=s.runtime_path("IP_STUDIO_FONT",Path(os.environ.get("SystemRoot","C:/Windows"))/"Fonts/simhei.ttf")
     shutil.copy2(font,folder/"studio.ttf")
-    if draft["template"]=="paper" and s.PAPER_ENGINE:
+    if draft["template"]=="paper" and s.PAPER_ENGINE and any(sh["directionSource"]=="preset" for sh in shots):
         web=package/"assets/web"
         shutil.copy2(web/"fibers.svg",folder/"fibers.svg")
         esbuild=modules/"esbuild/bin/esbuild"
         run(["node",esbuild,web/"paper3d.js","--bundle","--format=iife","--global-name=Paper","--outfile=paper.js"],folder)
-    spec={"style":draft["template"],"name":draft["host"]["name"],"title":draft["title"],"shots":shots,"total":total,"aspect":draft["aspect"]}
+    voice=voice_activity.measure(folder/"voice.wav",shots,FPS)
+    for shot in shots:
+        voice_activity.time_phrases(shot,voice)
+    spec={"style":draft["template"],"name":draft["host"]["name"],"title":draft["title"],"shots":shots,"total":total,"aspect":draft["aspect"],
+          "rig":"foldbird" if front=="/assets/foldbird.webp" else "image","voice":voice}
     (folder/"spec.json").write_text(s.packed(spec),encoding="utf-8")
     shutil.copy2(s.APP/"film.html",folder/"layout.template")
     return spec
@@ -243,7 +251,10 @@ def encode(key,spec,folder,full):
     substitutions={"WIDTH":str(width),"HEIGHT":str(height),"CLASS":spec["style"]+(" wide" if width>height else ""),
         "PAPER_JS":'<script src="paper.js"></script>' if (folder/"paper.js").is_file() else "",
         "PAPER_TEXTURE":"url('fibers.svg')" if (folder/"fibers.svg").is_file() else "none",
-        "HOST":'<img id="host" class="host" src="host.webp" alt="">',
+        "HOST":('<div id="host" class="host"><div class="host-portrait"><img src="host.webp" alt=""></div>'
+                '<svg class="host-waves" viewBox="0 0 60 55" aria-hidden="true"><g fill="none" stroke="#f2ce83" stroke-width="3.8" stroke-linecap="round">'
+                '<path d="M7 23q7 6 3 11"/><path d="M18 14q14 11 9 25"/><path d="M30 6q20 15 17 36"/></g></svg></div>'
+                if "host-portrait" in html_text else '<img id="host" class="host" src="host.webp" alt="">'),
         "DURATION":str(round(seconds,8)),"SPEC":s.packed(spec).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")}
     html_text=re.sub(r"__(WIDTH|HEIGHT|CLASS|PAPER_JS|PAPER_TEXTURE|HOST|DURATION|SPEC)__",lambda m:substitutions[m[1]],html_text)
     (folder/"index.html").write_text(html_text,encoding="utf-8")

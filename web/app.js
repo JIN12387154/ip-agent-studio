@@ -78,6 +78,7 @@ let state, routeTurn = 0, currentIp = "xiaojing", ipEdit = null, build = null, d
 let activeShot = 0, clock = 0, playing = false, raf = 0, lastFrame = 0, audio = null, toastTimer, uploading = false;
 let libraryFilter = "all";
 let shotDirty = false;
+let shotPreviewPlan = null, drawShotParts = null, previewTimer = 0, previewTicket = 0;
 
 const $ = id => document.getElementById(id);
 const act = (name, txt, cls = "btn", value = "", ico = "") =>
@@ -783,6 +784,7 @@ function templateDialog(id) {
     <span class="small">${hasExcerpt ? "小智在「编排工坊」分派工单，节选自《Google AI Pro 与反重力》说话声波版。" : "用本期内容生成有声 MP4，确认小样后再出全片。"}</span>
     <div class="actions">
       ${act("start-template", "用这个模板做一集", "btn primary", id, "film")}
+      ${id==="paper"?act("open-original-demo","看工作台原创小样","btn"):""}
     </div>
   </div>`);
 }
@@ -850,6 +852,7 @@ function currentShotPreview() {
   if (!shotDirty || !$("shot-text")) return base;
   return {
     ...base,
+    ...shotPreviewPlan,
     text: $("shot-text").value,
     action: $("shot-action").value,
     side: $("shot-side").value,
@@ -860,19 +863,63 @@ function currentShotPreview() {
 function paintStage(animate = false) {
   const s = currentShotPreview(), ip = draft.host, img = ip.views.front;
   const showText = !draft.timed || (clock >= s.start && clock < s.end);
-  const ratio = /黑边|画布比例|九比十六/.test(draft.shots.map(x => x.text).join("")) && draft.aspect === "9:16";
+  const ratio = /黑边|画布比例|九比十六/.test(draft.title+draft.shots.map(x => x.text).join("")) && /黑边|画布|横屏|竖屏|九比十六|画面边缘/.test(s.text);
+  const paper = draft.template==="paper" && state.paperExtension;
+  const directed = s.direction && (s.directionSource!=="preset" || (!ratio && !paper));
+  drawShotParts = null;
   $("stage-wrap").innerHTML = `<div class="stage ${esc(draft.template)} motion-${esc(s.motion || "enter")}${ratio ? " ratio-lesson" : ""}${draft.aspect === "16:9" ? " wide" : ""}${animate ? " animate" : ""}" style="--ar:${draft.aspect.replace(":", "/")}">
     <span class="stage-k">${esc(ip.name)}　/　${esc(draft.title)}</span>
     ${showText ? `<div class="cue-card">${esc(s.text)}</div>` : ""}
-    ${ratio && showText ? `<div class="ratio-diagram ${activeShot === draft.shots.length - 1 ? "fixed-ratio" : ""}" aria-label="横竖画布比例示意"><div class="ratio-frame"><i></i></div><small>画布示意　${activeShot === draft.shots.length - 1 ? "9:16" : "16:9"}</small></div>` : ""}
+    ${directed ? '<div class="editor-directed" id="shot-parts"></div>' : ratio && showText ? `<div class="ratio-diagram ${activeShot === draft.shots.length - 1 ? "fixed-ratio" : ""}" aria-label="横竖画布比例示意"><div class="ratio-frame"><i></i></div><small>画布示意　${activeShot === draft.shots.length - 1 ? "9:16" : "16:9"}</small></div>` : ""}
     ${img ? `<img class="stage-host ${s.side}" src="${esc(img)}" alt="${esc(ip.name)}">` : ""}
     ${showText ? `<span class="movement">${esc(s.action)}</span>` : ""}
   </div>`;
+  if (directed) {
+    const timeline=ShotMotion.timeline(draft.shots,activeShot,s);
+    const draw=draft.template==="paper"?PaperStage.mount($("shot-parts"),timeline.plan,draft.aspect==="9:16"):ShotMotion.mount($("shot-parts"),timeline.plan);
+    drawShotParts=time=>draw((time-timeline.start)/Math.max(.001,timeline.end-timeline.start));
+    drawShotParts(clock);
+  }
+}
+
+function directionSummary(shot) {
+  const box=$("shot-direction-summary"), plan=shot.direction;
+  if (!box || !plan) return;
+  const prefix=shot.directionSource==="fallback" ? "这段描述采用所选代码动效。 " : "";
+  box.textContent=prefix+plan.beats.map(b=>Math.round(100*b.at)+"–"+Math.round(100*b.until)+"% "+plan.objects[b.target].label+" · "+ShotMotion.labels[b.op]).join("　/　");
+}
+
+function directionInput() {
+  const value=$("shot-direction")?.value.trim();
+  if (!value) return undefined;
+  try {
+    const plan=JSON.parse(value);
+    if (!plan || Array.isArray(plan) || typeof plan!=="object") throw Error();
+    return plan;
+  } catch { throw Error("逐镜指令需要有效的 JSON 对象。"); }
+}
+
+function previewEditedDirection() {
+  const ticket=++previewTicket;
+  clearTimeout(previewTimer);
+  previewTimer=setTimeout(async()=>{
+    if (ticket!==previewTicket || !$("shot-direction")) return;
+    try {
+      const shot=currentShotPreview();
+      const result=await api("/api/shot/preview",{id:draft.id,rev:draft.rev,index:activeShot,text:shot.text,action:shot.action,side:shot.side,motion:shot.motion,direction:directionInput()});
+      if (ticket!==previewTicket || !$("shot-direction")) return;
+      shotPreviewPlan=result;
+      directionSummary(result); paintStage(false);
+    } catch (err) {
+      if (ticket===previewTicket && $("shot-direction-summary")) $("shot-direction-summary").textContent=err.message;
+    }
+  },120);
 }
 
 function shotForm() {
   const s = draft.shots[activeShot];
   shotDirty = false;
+  shotPreviewPlan=null; ++previewTicket; clearTimeout(previewTimer);
   $("shot-form").innerHTML = `<div class="form">
     <div class="field-head">
       <span class="tag mono">镜头 ${String(activeShot + 1).padStart(2, "0")} · ${s.start.toFixed(1)} – ${s.end.toFixed(1)} s</span>
@@ -880,11 +927,17 @@ function shotForm() {
     </div>
     <label>本镜字幕<textarea id="shot-text" maxlength="500">${esc(s.text)}</textarea></label>
     <label>画面动作<input id="shot-action" maxlength="220" value="${esc(s.action)}"></label>
+    <details><summary>查看或编辑逐镜指令</summary>
+      <p class="small" id="shot-direction-summary"></p>
+      ${act("load-direction","载入本镜指令","textlink")}
+      <label>自定义动作（可选）<textarea id="shot-direction" spellcheck="false" placeholder="留空可直接改画面动作，例如：让「信封」退回，让「印章」落下。"></textarea></label>
+    </details>
     <div class="pair">
       <label>代码动效<select id="shot-motion">${Object.entries(motionNames).map(([k, n]) => option(k, n, s.motion || "enter")).join("")}</select></label>
       <label>主持人位置<select id="shot-side">${option("left", "画面左侧", s.side)}${option("right", "画面右侧", s.side)}${option("off", "暂时让出画面", s.side)}</select></label>
     </div>
   </div>`;
+  directionSummary(s);
   if ($("shot-dirty-tip")) $("shot-dirty-tip").textContent = "";
   $("shot-list").querySelectorAll("button").forEach((b, i) => b.classList.toggle("active", i === activeShot));
 }
@@ -907,6 +960,7 @@ function seek(t, editor = true) {
     if (editor) shotForm();
     paintStage(true);
   }
+  if (drawShotParts) drawShotParts(clock);
   paintTime();
 }
 
@@ -1151,6 +1205,24 @@ async function action(name, value, el) {
   if (name === "new-draft") { newBuild(value || currentIp); go("create"); return; }
   if (name === "show-template") { templateDialog(value); return; }
   if (name === "sample") { modal(paperExcerpt.title, paperPlayer()); return; }
+  if (name === "open-original-demo") {
+    const vertical = value === "return-receipt";
+    const selected = vertical ? "return-receipt" : "recording-headroom";
+    modal(vertical ? "回执怎样回到发件人" : "给录音留点余量", `<div class="stack">
+      <div class="actions">${act("open-original-demo","横屏 · 录音电平",vertical?"btn":"btn primary","recording-headroom")}
+        ${act("open-original-demo","竖屏 · 回执流转",vertical?"btn primary":"btn","return-receipt")}</div>
+      <video class="video" controls playsinline preload="metadata" src="/sample/${selected}.mp4" style="max-height:52vh"></video>
+      ${act("recreate-original","用同一段口播重新制作","btn primary",selected)}</div>`);
+    return;
+  }
+  if (name === "recreate-original") {
+    const example=await api("/api/examples/" + (value==="return-receipt" ? "return-receipt" : "recording-headroom"));
+    newBuild(example.ip,null,example.template);
+    Object.assign(build,example,{plannerTarget:"local",selectedPlanner:null});
+    closeModal();
+    if(route()==="create")await render();else go("create");
+    return;
+  }
   if (name === "start-template") { newBuild(currentIp, null, value); go("create"); return; }
   if (name === "pick-template") { captureBuild(); build.template = value; await render(); return; }
   if (name === "pick-build-ip") { captureBuild(); build.ip = value; await render(); return; }
@@ -1264,12 +1336,16 @@ async function action(name, value, el) {
     if (audio) { audio.currentTime = clock; await audio.play(); }
     playing = true; lastFrame = 0; playLabel(); raf = requestAnimationFrame(tick); return;
   }
+  if (name === "load-direction") {
+    $("shot-direction").value=JSON.stringify(currentShotPreview().direction,null,2);
+    return;
+  }
   if (name === "save-shot") {
     stop(); playLabel();
     draft = await api("/api/shot", {
       id: draft.id, rev: draft.rev, index: activeShot,
       text: $("shot-text").value, action: $("shot-action").value,
-      side: $("shot-side").value, motion: $("shot-motion").value
+      side: $("shot-side").value, motion: $("shot-motion").value, direction:directionInput()
     });
     shotDirty = false;
     await refresh(); shell("draft", editorView()); shotForm(); paintStage(true); paintTime();
@@ -1338,6 +1414,7 @@ document.addEventListener("change", async e => {
     if ($("shot-dirty-tip")) $("shot-dirty-tip").textContent = "实时预演中 · 记得点击保存";
     if ($("shot-meta-live")) $("shot-meta-live").textContent = `${sideNames[$("shot-side").value] || $("shot-side").value} · ${motionNames[$("shot-motion").value] || "推入"}`;
     paintStage(true);
+    if (el.id==="shot-motion") previewEditedDirection();
     return;
   }
   if (el.type !== "file" || !el.files?.length) return;
@@ -1398,11 +1475,12 @@ document.addEventListener("input", e => {
     return;
   }
   if (id === "build-title") { updateBuildSummary(); return; }
-  if (id === "shot-action" || id === "shot-text") {
+  if (id === "shot-action" || id === "shot-text" || id === "shot-direction") {
     if (playing) { stop(); playLabel(); }
     shotDirty = true;
     if ($("shot-dirty-tip")) $("shot-dirty-tip").textContent = "实时预演中 · 记得点击保存";
     paintStage(false);
+    previewEditedDirection();
   }
 });
 
@@ -1411,7 +1489,7 @@ window.addEventListener("hashchange", () => { captureBuild(); captureIp(); rende
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 3) {
+    if ((state.apiVersion || 0) < 4) {
       const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
       if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
         location.replace(upgraded + location.search + location.hash);
@@ -1419,13 +1497,13 @@ async function boot() {
       }
       throw Error("请双击项目里的「打开工作台.cmd」载入新版。");
     }
-    await new Promise((resolve, reject) => {
+    await Promise.all(["/model-picker.js","/shot-motion.js","/paper-stage.js"].map(src => new Promise((resolve, reject) => {
       const script = document.createElement("script");
-      script.src = "/model-picker.js";
+      script.src = src;
       script.onload = resolve;
       script.onerror = () => reject(Error("模型选择组件未载入，请刷新工作台。"));
       document.head.append(script);
-    });
+    })));
     currentIp = state.ips[0].id;
     await render();
   } catch (err) {

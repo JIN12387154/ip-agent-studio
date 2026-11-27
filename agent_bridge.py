@@ -61,7 +61,7 @@ def serve(target):
 
     @server.tool()
     def deliver_storyboard(task_id:str, shots:list[dict], model_used:str="") -> dict:
-        """Return all shots in order. Each has index (zero based), action (Chinese), side (left/right/off), and optional motion (enter/focus/compare/recap)."""
+        """Return all shots in order with index, action, side, motion and executable direction. Get layouts, prop kinds, timed actions and an example from the assignment's directionGuide."""
         record_call()
         return s.deliver_shots(task_id,target,shots,model_used)
 

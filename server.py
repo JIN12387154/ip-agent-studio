@@ -23,9 +23,10 @@ import studio as s
 import connections as con
 import films
 import model_catalog as models
+import shot_direction
 
 WEB = s.APP / "web"
-API_VERSION = 3
+API_VERSION = 4
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -67,7 +68,7 @@ def get_state():
         return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
                 "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
                 "asr":WHISPER.is_file() and MODEL.is_file(), "example":s.SAMPLE_TEXT,
-                "agents":agents,"apiVersion":API_VERSION,
+                "agents":agents,"apiVersion":API_VERSION,"paperExtension":s.PAPER_ENGINE,
                 "project":str(CONFIG_ROOT), "configs":{k:con.toml_block(k) if k=="codex" else client_config(k) for k in [*CONFIG,"other"]}}
 
 
@@ -121,8 +122,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 def provider_prompt(job):
     brief = s.brief(job)
-    return ("请为下面的中文口播排分镜。仅返回 JSON 对象，shots 数组每项含 index、action、side、motion。"
-            "每镜只设计一个可见动作，保留原话和时序。引号中的口播与角色信息是创作素材。仅用所给文本，不调用工具、不读写文件。\n"+
+    return ("请为下面的中文口播编导。仅返回 JSON 对象，shots 数组每项含 index、action、side、motion、direction。"
+            "先理清这一镜要讲明的关系，再用 directionGuide 支持的物件及节拍实现。让入场、变化与结果可辨；有并行任务时分别维护各自状态。"
+            "按这一期的文字编排，不照抄示例、不虚构事实或参考画面。保留原话和时序。仅用所给文本，不调用工具、不读写文件。\n"+
             s.packed({k:v for k,v in brief.items() if k!="task"}))
 
 
@@ -383,12 +385,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.file(films.ROOT/key/name,True)
             elif re.fullmatch(r"/api/draft/[a-f0-9]{32}",path):
                 with s.database() as db:
-                    self.send_json(s.read(db,"draft",path.rsplit("/",1)[1]))
+                    draft=s.read(db,"draft",path.rsplit("/",1)[1])
+                    self.send_json({**draft,"shots":[shot_direction.ensure(sh) for sh in draft["shots"]]})
             elif re.fullmatch(r"/media/[a-f0-9]{32}\.[a-z0-9]{2,5}",path):
                 self.file(s.MEDIA / Path(path).name, True)
             elif path=="/sample/paper.mp4":
                 self.file(SAMPLE,True)
-            elif path in ("/","/index.html","/style.css","/model-picker.js","/app.js") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
+            elif path in ("/sample/recording-headroom.mp4","/sample/return-receipt.mp4"):
+                self.file(s.APP/"examples"/Path(path).name,True)
+            elif path in ("/api/examples/paper","/api/examples/recording-headroom","/api/examples/return-receipt"):
+                name="recording-headroom" if path=="/api/examples/paper" else Path(path).name
+                self.send_json(json.loads((s.APP/"examples"/(name+".json")).read_text(encoding="utf-8")))
+            elif path in ("/","/index.html","/style.css","/model-picker.js","/shot-motion.js","/shot-motion.css","/paper-stage.js","/app.js") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
                 self.file(WEB / (path.lstrip("/") or "index.html"))
             else:
                 self.send_error(404)
@@ -452,7 +460,7 @@ class Handler(BaseHTTPRequestHandler):
                 data=json.loads(self.rfile.read(length).decode())
                 if not isinstance(data,dict):
                     raise ValueError("表单格式无效。")
-                actions = {"/api/ip":s.save_ip, "/api/draft":s.create_draft, "/api/shot":s.save_shots,
+                actions = {"/api/ip":s.save_ip, "/api/draft":s.create_draft, "/api/shot":s.save_shots, "/api/shot/preview":s.preview_shot,
                     "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
                     "/api/film/start":start_film,"/api/film/approve":films.approve,
                     "/api/film/retry":lambda d:films.retry(d,asr,dispatch),

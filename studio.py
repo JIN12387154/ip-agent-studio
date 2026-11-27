@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
+import shot_direction
 
 APP = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("IP_STUDIO_DATA", APP / ".local")).resolve()
@@ -33,12 +34,12 @@ PAPER_ENGINE = all((PAPER_PACKAGE / "assets/web" / f).is_file() for f in
                    ("paper3d.js","mechanisms.js","direction.js","spring.js","fibers.svg"))
 
 TEMPLATES = [
-    {"id": "paper", "name": "立体纸艺剧场" if PAPER_ENGINE else "纸艺图卡",
-     "description": "用纸艺装置把一个概念演给观众看。" if PAPER_ENGINE else "用纸色卡片呈现要点。参考样片展示可选的立体纸艺扩展。", "kind": "13 秒实片节选"},
+    {"id":"paper","name":"立体纸艺剧场","description":"把本期要点做成可动的纸艺装置。参考样片展示另一期定制场景。","kind":"13 秒实片节选"},
     {"id": "editorial", "name": "现代图文", "description": "留白、重点词和按顺序展开的步骤。", "kind": "代码动画"},
     {"id": "poster", "name": "活力海报", "description": "放大关键一句，用色块带动节奏。", "kind": "代码动画"},
 ]
 SLOTS = {"front": "正面母图", "threequarter": "四分之三侧面", "side": "侧面", "back": "背面"}
+BUILTIN_VIEWS = {"/assets/host.webp","/assets/foldbird.webp"}
 AGENTS = {"google": "Google Antigravity", "workbuddy": "WorkBuddy", "doubao": "豆包 · 方舟智能体", "other": "其他 MCP 客户端"}
 AGENTS.update({"codex":"OpenAI Codex","claude":"Claude Code","gemini":"Gemini CLI","cursor":"Cursor","copilot":"GitHub Copilot",
                "openai":"OpenAI API","deepseek":"DeepSeek API","qwen":"通义千问 API","localapi":"本地模型 API","customapi":"自定义兼容 API"})
@@ -88,6 +89,9 @@ def initialize():
         sample = {"id": "xiaojing", "name": "小镜", "bio": "帮第一次剪视频的人解决一个具体问题。", "tone": "亲切、直截了当",
                   "look": "圆框眼镜、短黑发、米白上衣，讲重点时用右手指向画面。", "views": {"front": "/assets/host.webp"}, "rev": 1}
         db.execute("INSERT OR IGNORE INTO records VALUES ('ip',?,?,?)", (sample["id"], packed(sample), 0))
+        bird={"id":"foldbird","name":"阿折","bio":"用纸艺机关演示一个具体问题。","tone":"简短、清楚",
+              "look":"暖黄色折纸鸟，青绿色翅膀和珊瑚色围巾。","views":{"front":"/assets/foldbird.webp"},"rev":1}
+        db.execute("INSERT OR IGNORE INTO records VALUES ('ip',?,?,?)",(bird["id"],packed(bird),-1))
 
 
 def read(db, kind, key):
@@ -113,7 +117,7 @@ def check_rev(record, rev):
 
 
 def check_view(value):
-    if value == "/assets/host.webp":
+    if isinstance(value, str) and value in BUILTIN_VIEWS:
         return value
     if not isinstance(value, str) or not re.fullmatch(r"/media/[a-f0-9]{32}\.webp", value):
         raise ValueError("请先选择本机图片。")
@@ -196,6 +200,7 @@ def create_draft(data):
             role = roles[-1] if len(cues) > 1 and i == len(cues)-1 else roles[min(i, 2)]
             motion = "compare" if re.search("对比|对照|黑边|分别",cue["text"]) else ("enter" if i==0 else ("recap" if i==len(cues)-1 else "focus"))
             cue.update({"action": role, "motion":motion, "side": "left" if i % 2 == 0 else "right"})
+            shot_direction.apply(cue)
         series = data.get("series") or ""
         if series:
             read(db, "series", series)
@@ -205,19 +210,46 @@ def create_draft(data):
         return put(db, "draft", draft)
 
 
+def edit_shot(draft, data):
+    index = data.get("index")
+    if type(index) is not int or not 0 <= index < len(draft["shots"]):
+        raise ValueError("镜头编号无效。")
+    previous = draft["shots"][index]
+    shot = {**previous,
+            "text":string(data.get("text"),"字幕",500),
+            "action":string(data.get("action"),"镜头动作",220),
+            "side":enum(data.get("side",previous["side"]),["left","right","off"],"主持人位置"),
+            "motion":enum(data.get("motion",previous.get("motion","enter")),MOTIONS,"动效")}
+    if "direction" in data:
+        return shot_direction.apply(shot,data["direction"])
+    if previous.get("directionSource") in ("agent","manual") and shot["action"]==previous["action"]:
+        if shot["motion"]!=previous.get("motion"):
+            layout = {"compare":"compare","focus":"focus"}.get(shot["motion"],"sequence")
+            shot["direction"]={**previous["direction"],"layout":layout}
+        return shot
+    if shot.get("direction") and all(shot.get(k)==previous.get(k) for k in ("text","action","motion")):
+        return shot
+    shot_direction.apply(shot)
+    if shot["directionSource"]=="preset" and shot["motion"]!=previous.get("motion"):
+        shot["directionSource"]="manual-preset"
+    return shot
+
+
+def preview_shot(data):
+    with database() as db:
+        draft=read(db,"draft",data.get("id"))
+        check_rev(draft,data.get("rev"))
+        shot=edit_shot(draft,data)
+        return {"direction":shot["direction"],"directionSource":shot["directionSource"]}
+
+
 def save_shots(data):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         draft = read(db, "draft", data.get("id"))
         check_rev(draft, data.get("rev"))
-        index = data.get("index")
-        if type(index) is not int or not 0 <= index < len(draft["shots"]):
-            raise ValueError("镜头编号无效。")
-        shot = draft["shots"][index]
-        shot["text"] = string(data.get("text"), "字幕", 500)
-        shot["action"] = string(data.get("action"), "镜头动作", 220)
-        shot["side"] = enum(data.get("side"), ["left", "right", "off"], "主持人位置")
-        shot["motion"] = enum(data.get("motion",shot.get("motion","enter")),MOTIONS,"预演动作")
+        edited=edit_shot(draft,data)
+        draft["shots"][data["index"]]=edited
         draft.update({"rev": draft["rev"]+1, "updated": time.time(), "by": "手动修订"})
         return put(db, "draft", draft)
 
@@ -271,13 +303,14 @@ def brief(job):
                   if job.get("mode")=="queue" and job.get("model") else "")
     if job["kind"] == "ip":
         return {"task": public_job(job), "name": item["name"], "description": item["look"], "persona": item["bio"],
-                "masterImage": str((APP / "web/assets/host.webp") if item["views"].get("front") == "/assets/host.webp" else (MEDIA / Path(item["views"]["front"]).name)) if item["views"].get("front") else None,
+                "masterImage": str((APP/"web"/item["views"]["front"].lstrip("/")) if item["views"].get("front") in BUILTIN_VIEWS else (MEDIA / Path(item["views"]["front"]).name)) if item["views"].get("front") else None,
                 "deliverTo": str(INBOX / job["id"]), "requestedViews": SLOTS,
                 "instruction":"按外观描述及已有母图制作角色设定。将四份实际图片保存到 deliverTo，调用 deliver_character 交回文件名。"+model_note}
     return {"task": public_job(job), "role": item["host"]["name"], "persona": item["host"]["bio"],
             "template": item["template"], "aspect": item["aspect"],
             "shots": [{"index":i, "text":s["text"], "start":s["start"], "end":s["end"]} for i,s in enumerate(item["shots"])],
-            "instruction":"逐镜返回画面动作、预演动效和角色站位。保持原句、顺序、时间。motion 选 enter、focus、compare、recap，side 选 left、right、off。"+model_note}
+            "directionGuide":shot_direction.GUIDE,
+            "instruction":"按本期台词逐镜返回 action、motion、side 和可执行的 direction。参考 directionGuide 的格式，重选本镜物件和动作。保持原句、顺序、时间。motion 选 enter、focus、compare、recap，side 选 left、right、off。"+model_note}
 
 
 def matching_job(db, key, target, kind=None):
@@ -328,11 +361,12 @@ def deliver_shots(key, target, changes, model_used=""):
         if not isinstance(changes,list) or len(changes) != len(draft["shots"]):
             raise ValueError("交回的镜头数量不匹配。")
         for i, change in enumerate(changes):
-            if not isinstance(change,dict) or change.get("index") != i:
+            if not isinstance(change,dict) or type(change.get("index")) is not int or change["index"] != i:
                 raise ValueError("镜头序号须从 0 连续递增。")
             draft["shots"][i].update({"action": string(change.get("action"), "镜头动作", 220),
                 "motion":enum(change.get("motion",draft["shots"][i].get("motion","enter")),MOTIONS,"预演动作"),
                 "side": enum(change.get("side"), ["left","right","off"], "主持人位置")})
+            shot_direction.apply(draft["shots"][i],change.get("direction"),"agent")
         return finish_job(db, job, draft, model_used)
 
 
