@@ -114,6 +114,46 @@ def directions_for(changes, start, total):
     return directions
 
 
+def normalize_actions(changes, scenes):
+    """The model's saved visual description can supply a missing action caption."""
+    if not isinstance(changes,list):
+        return changes
+    result=[]
+    for change in changes:
+        if not isinstance(change,dict) or type(change.get("index")) is not int or not 0<=change["index"]<len(scenes):
+            result.append(change)
+            continue
+        action=change.get("action")
+        if not isinstance(action,str) or not action.strip() or action.strip() in motion.PRESETS:
+            action=scenes[change["index"]]["visual"]
+        result.append({**change,"action":action.strip()[:220]})
+    return result
+
+
+def repair_current_batch(job, changes):
+    """Keep valid authored shots; only repair a malformed shot that actually arrived."""
+    start=job["completedShots"]
+    scenes=job["outline"]["scenes"]
+    total=len(scenes)
+    if not isinstance(changes,list) or not 0<len(changes)<=min(BATCH,total-start):
+        raise ValueError(f"需要索引 {start} 起的实际模型镜头。")
+    framings={f["shot"]:f["framing"] for f in job["outline"].get("art",{}).get("frames",[])}
+    result=[]
+    for i,item in enumerate(normalize_actions(changes,scenes),start):
+        if not isinstance(item,dict) or type(item.get("index")) is not int or item["index"]!=i:
+            raise ValueError(f"请重新交回索引 {i} 的镜头。")
+        required=framings.get(i+1)
+        shot=directions_for([item],i,total)[0]
+        if required and shot["direction"].get("framing","stage")!=required:
+            shot["direction"]=motion.validate({**shot["direction"],"framing":required})
+        plan=shot["direction"]
+        if i==0 and required and all(next((b["op"] for b in plan["beats"] if b["target"]==j),"")=="reveal" for j in range(len(plan["objects"]))):
+            first=next(b for b in plan["beats"] if b["target"]==0)
+            first["op"]="focus"
+        result.append(shot)
+    return result
+
+
 def assemble(draft, outline, directions):
     cues = units(draft)
     shots = []

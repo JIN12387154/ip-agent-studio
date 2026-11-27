@@ -46,19 +46,11 @@ async function load(){
     const b=document.createElement("button");b.textContent=labels[i]+" · "+(draft.shots[f.shot-1].direction.title||("第 "+f.shot+" 镜"));
     b.onclick=()=>select(i);$("frames").append(b);
   }
-  $("review").hidden=$("bible").hidden=false;$("accept").hidden=!draft.canAccept;
+  $("review").hidden=$("bible").hidden=false;
   write("status","可执行美术校样 · v"+draft.rev+" · 静音检查构图与动作");
   $("play").onclick=()=>{if(raf){stop();return;}if(clock>=1)seek(0);write("play","暂停动作");raf=requestAnimationFrame(tick);};
   $("scrub").oninput=()=>{stop();seek(Number($("scrub").value)/1000);};
   $("blind").onchange=()=>$("screen").classList.toggle("blind",$("blind").checked);
-  $("accept").onclick=async()=>{
-    $("accept").disabled=true;
-    try{
-      const r=await fetch("/api/film/accept-look",{method:"POST",headers:{"Content-Type":"application/json","X-Studio-Request":"1"},body:JSON.stringify({id:key,rev:draft.rev,confirmed:true})});
-      if(!r.ok)throw Error((await r.json()).error);
-      location.assign("/#film/"+key);
-    }catch(e){write("error",e.message);$("accept").disabled=false;}
-  };
   select(0);
 }
 load().catch(err=>write("error",err.message));

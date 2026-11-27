@@ -34,8 +34,7 @@ function buildPlannerFields() {
       <div id="build-model-box" aria-live="polite"></div>
     </div>
     <div class="small" id="build-model-help"></div>
-    ${build.plannerTarget!=="local" ? `<label><input id="review-look" type="checkbox" ${build.reviewLook?"checked":""}> 先审关键画面和动作，再制作有声小样</label>` : ""}
-    ${build.source==="video" && (state.agents[build.plannerTarget]?.planMode==="queue" || build.plannerTarget==="codex" || apiPresets[build.plannerTarget]) ? `<label><input id="share-frames" type="checkbox" ${build.shareFrames?"checked":""}> 同时把原视频关键帧交给模型参考</label>` : ""}
+    ${build.source==="video" && (state.agents[build.plannerTarget]?.planMode==="queue" || build.plannerTarget==="codex" || apiPresets[build.plannerTarget]) ? `<label class="share-frames"><input id="share-frames" type="checkbox" ${build.shareFrames?"checked":""}> 同时把原视频关键帧交给模型参考</label>` : ""}
   </div>`;
 }
 

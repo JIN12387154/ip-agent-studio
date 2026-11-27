@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import studio as s
 import production_events as events
+import sample_cut
 import shot_direction
 import voice_activity
 
@@ -24,6 +25,40 @@ LIMIT = 10.0
 HIDDEN = getattr(subprocess,"CREATE_NO_WINDOW",0)
 _waiting = set()
 _waiting_lock = threading.Lock()
+_locked_samples = set()
+_cleanup_lock = threading.Lock()
+_next_cleanup = 0.0
+
+
+def remove_sample_files(key):
+    folder=ROOT/key
+    if not re.fullmatch("[a-f0-9]{32}",key) or folder.resolve()!=ROOT.resolve()/key:
+        raise ValueError("小样输出目录无效。")
+    with _cleanup_lock:
+        try:
+            for name in ("sample-picture.mp4","sample.pending.mp4","sample.mp4"):
+                (folder/name).unlink(missing_ok=True)
+        except PermissionError:
+            _locked_samples.add(key)
+        else:
+            _locked_samples.discard(key)
+
+
+def retry_sample_cleanup():
+    global _next_cleanup
+    now=time.monotonic()
+    with _cleanup_lock:
+        if not _locked_samples or now<_next_cleanup:
+            return
+        _next_cleanup=now+10
+        keys=tuple(_locked_samples)
+    for key in keys:
+        remove_sample_files(key)
+
+
+def sample_deleted(key):
+    with s.database() as db:
+        return bool(s.read(db,"film",key).get("sampleDeleted"))
 
 
 def digest(path):
@@ -35,6 +70,7 @@ def set_job(key,**values):
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
         job=s.read(db,"film",key)
+        s.check_sample(job)
         job.update(values,updated=time.time())
         if "phase" in values:
             job.pop("renderProgress",None)
@@ -44,6 +80,7 @@ def set_job(key,**values):
 
 def public(job):
     return {k:v for k,v in job.items() if k not in ("input","snapshot","activity","activityAt","renderProgress")} | {
+        "sampleMode":job.get("sampleMode") or ("opening" if job.get("sampleHash") and not job.get("sampleSegments") else "highlights"),
         "hasLookboard":bool(job.get("snapshot",{}).get("director",{}).get("art"))}
 
 
@@ -93,7 +130,7 @@ def progress(film, task):
     title, detail = last["label"], ""
     pending = film.get("planPending") and not film.get("planComplete")
     if state == "needs_attention":
-        title = f"小样暂停，{name} 的镜头委托待核对"
+        title = f"小样已停止，{name} 暂无新进展" if task.get("stopReason") in ("agent_idle","client_idle") else f"小样已暂停 · {name}"
         detail = (task.get("note") or film.get("phase") or "") + " 视频尚未开始渲染。"
     elif state == "awaiting_agent":
         title = f"等待 {name} 领取任务"
@@ -114,7 +151,8 @@ def progress(film, task):
         detail = "校样使用本期角色、镜头与绘图代码。采用这版画面方向后开始制作有声小样。"
     elif state == "complete":
         title = "全片已可以播放"
-    return {"title":title, "detail":detail, "started": start, "lastAt":last_at, "now":time.time(),
+    return {**events.stage_progress(film,task,state),
+            "title":title, "detail":detail, "started": start, "lastAt":last_at, "now":time.time(),
             "events":timeline[-32:], "frames":film.get("renderProgress"),
             "canRetryAgent":state=="needs_attention" and task.get("mode")=="direct"}
 
@@ -133,12 +171,15 @@ def status(key):
 
 def start(data,asr,submit_plan=None):
     request=s.string(data.get("request"),"制作标识",64)
+    sample_mode=s.enum(data.get("sampleMode","highlights"),("highlights","opening"),"小样范围")
     if not re.fullmatch("[a-f0-9-]{32,36}",request):
         raise ValueError("制作标识无效，请重新打开制作页。")
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
         for old in s.rows(db,"film"):
             if old["request"]==request:
+                if old.get("sampleDeleted"):
+                    raise ValueError("这份小样已删除，请从制作页重新开始。")
                 return public(old)
         draft=None
         planner=data.get("planner")
@@ -149,8 +190,8 @@ def start(data,asr,submit_plan=None):
             if chosen!=draft["aspect"]:
                 draft={**draft,"id":s.uid(),"rev":1,"aspect":chosen,"series":"","updated":time.time()}
                 s.put(db,"draft",draft)
-            existing=next((j for j in s.rows(db,"film") if j.get("draft")==draft["id"] and j.get("rev")==draft["rev"]
-                           and bool(j.get("reviewLook"))==(data.get("reviewLook") is True)
+            existing=next((j for j in s.rows(db,"film") if not j.get("sampleDeleted") and j.get("draft")==draft["id"] and j.get("rev")==draft["rev"]
+                           and j.get("sampleMode","opening" if j.get("sampleHash") else "highlights")==sample_mode
                            and (not planner or j.get("planner")==planner) and j["state"]!="sample_failed"),None)
             if existing:
                 return public(existing)
@@ -170,15 +211,14 @@ def start(data,asr,submit_plan=None):
             s.string(data.get("title"),"本期标题",90)
         job={"id":s.uid(),"request":request,"draft":draft["id"] if draft else None,"rev":draft["rev"] if draft else None,
              "title":draft["title"] if draft else data["title"],"aspect":draft["aspect"] if draft else data.get("aspect","9:16"),
-             "state":"sample_running","phase":"已排队，准备制作小样","created":time.time(),"updated":time.time(),"input":data}
+             "state":"sample_running","phase":"已排队，准备制作小样","created":time.time(),"updated":time.time(),"input":data,
+             "sampleMode":sample_mode}
         if draft:
             job["snapshot"]=draft
         if planner:
             job["planner"]=planner
         elif draft and draft.get("planner"):
             job.update(planner=draft["planner"],planComplete=True)
-        if data.get("reviewLook") is True:
-            job["reviewLook"]=True
         s.put(db,"film",job)
     POOL.submit(produce,job["id"],False,asr,submit_plan)
     return public(job)
@@ -187,12 +227,15 @@ def start(data,asr,submit_plan=None):
 def retry(data,asr,submit_plan=None):
     with s.database() as db:
         job=s.read(db,"film",data.get("id"))
+        s.check_sample(job)
         if job["state"]!="sample_failed":
             raise ValueError("只有制作失败的小样可在这里重试。")
+        if job.get("needsDirection") and not job.get("planner"):
+            raise ValueError("当前草稿缺少可执行镜头，请从草稿页选择编导模型制作小样。")
         inputs={"draft":job["draft"],"rev":s.read(db,"draft",job["draft"])["rev"]} if job.get("draft") else job["input"]
         if job.get("planner") and not job.get("planComplete"):
             inputs={**inputs,"planner":job["planner"]}
-    return start({**inputs,"request":data.get("request")},asr,submit_plan)
+    return start({**inputs,"sampleMode":job.get("sampleMode","highlights"),"request":data.get("request")},asr,submit_plan)
 
 
 def approve(data):
@@ -215,26 +258,61 @@ def approve(data):
 
 
 def accept_look(data):
+    """Compatibility for an already-open review tab from an older release."""
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
         job=s.read(db,"film",data.get("id"))
-        draft=s.read(db,"draft",job["draft"])
-        s.check_rev(draft,data.get("rev"))
-        if job.get("lookAccepted")==draft["rev"]:
+        if job["state"] != "look_review":
             return public(job)
-        if job["state"]!="look_review" or not draft.get("director",{}).get("art") or data.get("confirmed") is not True:
-            raise ValueError("请在本期的审美校样中确认当前版本。")
-        job.update(state="sample_running",phase="已采用画面方向，准备制作有声小样",updated=time.time(),
-                   rev=draft["rev"],snapshot=draft,lookAccepted=draft["rev"])
-        s.record_event(job,job["phase"],job["updated"])
-        s.put(db,"film",job)
-    POOL.submit(produce,job["id"],False,None)
+        ready=queue_legacy_look(db,job)
+    if ready:
+        POOL.submit(produce,job["id"],False,None)
     return public(job)
 
 
+def queue_legacy_look(db,job):
+    draft=s.read(db,"draft",job["draft"])
+    changed=job["rev"]!=draft["rev"]
+    phase=f"按当前已编辑 v{draft['rev']} 自动制作关键片段" if changed else "分镜已就绪，已自动排队制作关键片段"
+    if changed:
+        # Kept under a private record kind: historical design stays local and out of film responses.
+        s.put(db,"look-archive",{"id":job["id"],"rev":job["rev"],"snapshot":job["snapshot"]})
+    try:
+        if not draft.get("director",{}).get("art",{}).get("frames") or not draft.get("shots"):
+            raise ValueError("缺少导演方案")
+        for shot in draft["shots"]:
+            if shot.get("directionSource") not in ("agent","manual"):
+                raise ValueError("缺少模型或编辑确认的逐镜指令")
+            shot_direction.validate(shot.get("direction"))
+    except (ValueError,TypeError,KeyError):
+        job.update(state="sample_failed",phase="当前草稿需重新编导",error="请用编导模型整理当前草稿，再制作关键片段。",
+                   updated=time.time(),needsDirection=True,planComplete=False,planPending=False)
+        s.record_event(job,job["phase"],job["updated"])
+        s.put(db,"film",job)
+        return False
+    job.update(state="sample_running",phase=phase,updated=time.time(),
+               rev=draft["rev"],snapshot=draft,title=draft["title"],aspect=draft["aspect"],reviewLook=False,sampleMode="highlights")
+    s.record_event(job,job["phase"],job["updated"])
+    s.put(db,"film",job)
+    return True
+
+
 def recover(pending_only=False):
+    resumed=[]
+    discarded=[]
     with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
         for job in s.rows(db,"film"):
+            if job.get("sampleDeleted"):
+                discarded.append(job["id"])
+                continue
+            if job["state"]=="look_review":
+                if queue_legacy_look(db,job):
+                    resumed.append(job["id"])
+                continue
+            if job["state"]=="sample_running" and job.get("reviewLook"):
+                job.update(reviewLook=False,sampleMode="highlights")
+                s.put(db,"film",job)
             if job.get("planPending") and job["state"]=="sample_running":
                 with _waiting_lock:
                     _waiting.add(job["id"])
@@ -245,10 +323,15 @@ def recover(pending_only=False):
                 job.pop("renderProgress",None)
                 s.record_event(job,job["phase"],job["updated"])
                 s.put(db,"film",job)
+    for key in resumed:
+        POOL.submit(produce,key,False,None)
+    for key in discarded:
+        remove_sample_files(key)
 
 
 def advance_agents():
     """Continue MCP or CLI assignments even when the review page is closed."""
+    retry_sample_cleanup()
     with _waiting_lock:
         keys=tuple(_waiting)
     for key in keys:
@@ -281,11 +364,11 @@ def advance_agents():
             POOL.submit(produce,key,False,None)
 
 
-def run(cmd,folder,env=None,timeout=300,on_line=None):
+def run(cmd,folder,env=None,timeout=300,on_line=None,current=None):
     with (folder/"production.log").open("ab") as log:
         command=[str(x) for x in cmd]
         if on_line:
-            code=events.follow(command,folder,on_line,env=env,log=log,timeout=timeout)
+            code=events.follow(command,folder,on_line,env=env,log=log,timeout=timeout,idle_timeout=events.RENDER_IDLE_SECONDS,current=current)
         else:
             code=subprocess.run(command,cwd=folder,stdout=log,stderr=subprocess.STDOUT,env=env,timeout=timeout,creationflags=HIDDEN).returncode
     if code:
@@ -357,6 +440,9 @@ def materials(job,folder):
         voice_activity.time_phrases(shot,voice)
     spec={"style":draft["template"],"name":draft["host"]["name"],"title":draft["title"],"shots":shots,"total":total,"aspect":draft["aspect"],
           "rig":"foldbird" if front=="/assets/foldbird.webp" else "image","voice":voice}
+    if job.get("sampleMode","highlights")=="highlights":
+        frames=draft.get("director",{}).get("art",{}).get("frames",[])
+        spec["highlights"]=sample_cut.segments(shots,frames,total,FPS)
     (folder/"spec.json").write_text(s.packed(spec),encoding="utf-8")
     shutil.copy2(s.APP/"film.html",folder/"layout.template")
     return spec
@@ -364,7 +450,11 @@ def materials(job,folder):
 
 def encode(key,spec,folder,full):
     total=spec["total"]
-    seconds=total if full else min(total,LIMIT)
+    excerpts=[] if full else spec.get("highlights",[])
+    seconds=sum(p["endFrame"]-p["startFrame"] for p in excerpts)/FPS if excerpts else (total if full else min(total,LIMIT))
+    if excerpts:
+        numbers="、".join(str(p["shot"]) for p in excerpts)
+        set_job(key,sampleSegments=excerpts,phase=f"已选取第 {numbers} 镜，准备绘制关键片段")
     width,height=(720,1280) if spec["aspect"]=="9:16" else (1280,720)
     phase="全片" if full else "小样"
     # Both runs use the same copy of the character, recording, timeline and layout.
@@ -376,7 +466,7 @@ def encode(key,spec,folder,full):
                 '<svg class="host-waves" viewBox="0 0 60 55" aria-hidden="true"><g fill="none" stroke="#f2ce83" stroke-width="3.8" stroke-linecap="round">'
                 '<path d="M7 23q7 6 3 11"/><path d="M18 14q14 11 9 25"/><path d="M30 6q20 15 17 36"/></g></svg></div>'
                 if "host-portrait" in html_text else '<img id="host" class="host" src="host.webp" alt="">'),
-        "DURATION":str(round(seconds,8)),"SPEC":s.packed(spec).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")}
+        "DURATION":str(round(seconds,8)),"SPEC":s.packed({**spec,"excerpts":excerpts,"fps":FPS}).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")}
     html_text=re.sub(r"__(WIDTH|HEIGHT|CLASS|PAPER_JS|PAPER_TEXTURE|HOST|DURATION|SPEC)__",lambda m:substitutions[m[1]],html_text)
     (folder/"index.html").write_text(html_text,encoding="utf-8")
     env=dict(os.environ,DO_NOT_TRACK="1",HYPERFRAMES_SKIP_SKILLS="1",HYPERFRAMES_FFMPEG_PATH=shutil.which("ffmpeg") or "ffmpeg",HYPERFRAMES_FFPROBE_PATH=shutil.which("ffprobe") or "ffprobe")
@@ -389,18 +479,20 @@ def encode(key,spec,folder,full):
     set_job(key,phase=f"检查{phase}画面与时间线")
     run(["node",cli,"check",folder],folder,env,timeout=180)
     set_job(key,phase=f"编码{phase} · {seconds:.1f} 秒")
-    last_label, last_write = "", 0
+    previous, last_label, last_write = None, "", 0
 
     def report_frame(line):
-        nonlocal last_label, last_write
+        nonlocal previous, last_label, last_write
         item = events.render_signal(line)
-        if not item:
+        if not item or item==previous:
             return False
+        previous=item
         now = time.monotonic()
         if item["label"] != last_label or now - last_write >= .8 or ("total" in item and item["done"] == item["total"]):
             with s.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 record = s.read(db,"film",key)
+                s.check_sample(record)
                 if record.get("renderProgress") != item:
                     s.record_event(record,item["label"])
                     record["renderProgress"] = item
@@ -409,10 +501,11 @@ def encode(key,spec,folder,full):
         return True
 
     run(["node",cli,"render",folder,"--workers","1","--fps",str(FPS),"--quality","standard","--output",video],
-        folder,env,max(360,int(seconds*12)),report_frame)
+        folder,env,max(360,int(seconds*12)),report_frame,None if full else lambda:not sample_deleted(key))
     set_job(key,phase=f"合成声音并校验{phase}")
     tmp=folder/(name+".pending.mp4")
-    run(["ffmpeg","-y","-v","error","-i",video,"-i",folder/"voice.wav","-map","0:v:0","-map","1:a:0","-c:v","copy","-af","apad","-c:a","aac","-ar","48000","-b:a","144k","-t",f"{seconds:.8f}","-metadata","comment=制作工具：不露脸 IP 创作台（作者：地球带货日记）","-movflags","+faststart",tmp],folder)
+    audio_options=["-filter_complex",sample_cut.audio_filter(excerpts,FPS),"-map","[speech]"] if excerpts else ["-map","1:a:0","-af","apad"]
+    run(["ffmpeg","-y","-v","error","-i",video,"-i",folder/"voice.wav","-map","0:v:0",*audio_options,"-c:v","copy","-c:a","aac","-ar","48000","-b:a","144k","-t",f"{seconds:.8f}","-metadata","comment=制作工具：不露脸 IP 创作台（作者：地球带货日记）","-movflags","+faststart",tmp],folder)
     meta=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_format","-show_streams","-of","json",str(tmp)],creationflags=HIDDEN))
     v=next((v for v in meta["streams"] if v["codec_type"]=="video"),{})
     a=next((v for v in meta["streams"] if v["codec_type"]=="audio"),{})
@@ -431,6 +524,8 @@ def produce(key,full,asr,submit_plan=None):
     try:
         with s.database() as db:
             job=s.read(db,"film",key)
+        if job.get("sampleDeleted") and not full:
+            return
         if full:
             spec=json.loads((folder/"spec.json").read_text(encoding="utf-8"))
         else:
@@ -439,7 +534,7 @@ def produce(key,full,asr,submit_plan=None):
                 if data["source"]!="text":
                     set_job(key,phase="正在本机识别原声和字幕")
                     asr(data["media"])
-                draft=s.create_draft(data)
+                draft=s.create_draft(data,film_id=key)
                 job=set_job(key,draft=draft["id"],rev=draft["rev"],snapshot=draft,phase=f"已整理 {len(draft['shots'])} 段口播")
             if job.get("planner") and not job.get("planComplete"):
                 if not submit_plan:
@@ -451,14 +546,19 @@ def produce(key,full,asr,submit_plan=None):
                 with _waiting_lock:
                     _waiting.add(key)
                 return
-            if job.get("reviewLook") and job["snapshot"].get("director",{}).get("art") and not job.get("lookAccepted"):
-                set_job(key,state="look_review",phase="逐镜指令已齐，三张审美校样待确认")
-                return
             set_job(key,phase="正在合成中文配音" if job["snapshot"]["source"]=="text" else "正在对齐原声与画面")
             spec=materials(job,folder)
         values=encode(key,spec,folder,full)
         set_job(key,state="complete" if full else "sample_ready",phase="全片已生成" if full else "小样已生成，等待确认",**values)
+    except s.DeletedSample:
+        pass
     except Exception as exc:
         with (folder/"production.log").open("a",encoding="utf-8") as f:
             f.write("\n"+str(exc)+"\n")
-        set_job(key,state="full_failed" if full else "sample_failed",phase="制作遇到问题",error=str(exc)[:300])
+        try:
+            set_job(key,state="full_failed" if full else "sample_failed",phase="制作遇到问题",error=str(exc)[:300])
+        except s.DeletedSample:
+            pass
+    finally:
+        if not full and sample_deleted(key):
+            remove_sample_files(key)

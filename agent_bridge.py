@@ -45,7 +45,8 @@ def serve(target):
         """List open storyboard and character tasks assigned to this client."""
         record_call()
         with s.database() as db:
-            return [s.public_job(j) for j in s.rows(db,"job") if j["target"]==target and j["status"] in ("待领取","已领取")
+            return [s.public_job(j) for j in s.rows(db,"job") if j["target"]==target
+                    and (j["status"] in ("待领取","已领取") or (j["status"]=="待核对" and j.get("stopReason")=="client_idle"))
                     and j.get("claimedVia")!="cli"
                     and s.read(db,j["kind"],j["key"])["rev"]==j["rev"]]
 

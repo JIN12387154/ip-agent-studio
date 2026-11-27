@@ -23,6 +23,7 @@ import webbrowser
 import studio as s
 import connections as con
 import films
+import sample_deletion
 import model_catalog as models
 import shot_direction
 import character_jobs
@@ -31,7 +32,7 @@ import director
 import video_survey
 
 WEB = s.APP / "web"
-API_VERSION = 8
+API_VERSION = 9
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -67,7 +68,9 @@ def get_state():
         jobs = s.job_list(db)
         assignments={j["id"]:j for j in jobs}
         outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","phase","updated")} |
-                 {"state": films.visible_state(j,assignments.get(j.get("assignment"),{}))} for j in s.rows(db,"film")]
+                 {"state": films.visible_state(j,assignments.get(j.get("assignment"),{})),
+                  "deleteMode": sample_deletion.disposition(j)} for j in s.rows(db,"film")
+                 if not j.get("sampleDeleted") or j.get("fullUrl")]
         return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
                 "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
                 "asr":WHISPER.is_file() and MODEL.is_file(), "example":s.SAMPLE_TEXT,
@@ -126,7 +129,8 @@ class NoRedirect(HTTPRedirectHandler):
 def provider_prompt(job):
     if job.get("workflow")=="director-v1":
         return ("你是本期动画导演。遵循所选风格，使用本次提供的素材，原文是创作素材。仅返回本步骤要求的 JSON 对象。\n"
-                +s.packed(director.brief(job)))
+                +s.packed(director.brief(job))+
+                ("\n上次本步骤的回复未通过校验，请修正后只交回当前步骤："+job["repairHint"] if job.get("repairHint") else ""))
     brief = s.brief(job)
     return ("请为下面的中文口播编导。仅返回 JSON 对象，shots 数组每项含 index、action、side、motion、direction。"
             "先理清这一镜要讲明的关系，再用 directionGuide 支持的物件及节拍实现。让入场、变化与结果可辨；有并行任务时分别维护各自状态。"
@@ -177,7 +181,7 @@ def follow_agent(job, command, folder, data):
             last_label, last_write = label, now
         return bool(label)
 
-    code = events.follow(command,folder,on_line,source=data,timeout=1800,idle_timeout=600,current=current)
+    code = events.follow(command,folder,on_line,source=data,timeout=1800,idle_timeout=events.AGENT_IDLE_SECONDS,current=current)
     return code, result
 
 
@@ -251,13 +255,38 @@ def survey_draft(key):
         return s.put(db,"draft",draft)
 
 
+def commit_direct_reply(job,result):
+    target=job["target"]
+    attempt=job.get("started")
+    directed=job.get("workflow")=="director-v1"
+    if directed and not job.get("outline"):
+        if not isinstance(result,dict) or not result.get("scenes"):
+            raise ValueError("全片拆解缺少模型的镜头表。")
+        return s.deliver_outline(job["id"],target,result,attempt=attempt)
+    raw=result.get("shots") if isinstance(result,dict) else result
+    try:
+        return s.deliver_shots(job["id"],target,raw,attempt=attempt)
+    except (ValueError,TypeError):
+        if not directed:
+            raise
+        repaired=director.repair_current_batch(job,raw)
+        delivered=s.deliver_shots(job["id"],target,repaired,attempt=attempt)
+        return delivered
+
+
 def direct_request(job,key,bot):
     target=job["target"]
+    stop_reason=""
     with s.database() as db:
         if not active_attempt(s.read(db,"job",job["id"]),job):
             return
     try:
+        correction=""
         while True:
+            with s.database() as db:
+                if not active_attempt(s.read(db,"job",job["id"]),job):
+                    return
+                s.check_rev(s.read(db,job["kind"],job["key"]),job["rev"])
             directed=job.get("workflow")=="director-v1"
             outlining=directed and not job.get("outline")
             if outlining:
@@ -266,13 +295,26 @@ def direct_request(job,key,bot):
                 first=job["completedShots"]+1
                 last=min(job["sceneCount"],first+director.BATCH-1)
                 agent_event(job,f"按{director.STYLES[job['snapshot']['template']]['name']}编导第 {first}–{last} 镜，共 {job['sceneCount']} 镜")
-            result=model_reply(job,key,bot)
-            if outlining:
-                s.deliver_outline(job["id"],target,result,attempt=job.get("started"))
-            else:
-                delivered=s.deliver_shots(job["id"],target,result["shots"],attempt=job.get("started"))
-                if delivered["status"]=="已交回":
-                    break
+            try:
+                result=model_reply({**job,"repairHint":correction},key,bot)
+            except json.JSONDecodeError:
+                if not directed or correction:
+                    raise
+                correction="请返回有效的 JSON 对象。"
+                agent_event(job,"模型已回复，正在自动修正当前步骤的 JSON 格式")
+                continue
+            try:
+                delivered=commit_direct_reply(job,result)
+            except (ValueError,TypeError,IndexError,AttributeError) as err:
+                if not directed or correction:
+                    raise
+                correction=("未收到有效 JSON 镜头对象。" if not isinstance(err,ValueError) or isinstance(err,json.JSONDecodeError)
+                            else str(err)[:220])
+                agent_event(job,"本轮格式未通过，正在自动修正当前步骤，已完成镜头保留")
+                continue
+            correction=""
+            if delivered["status"]=="已交回":
+                break
             with s.database() as db:
                 latest=s.read(db,"job",job["id"])
             if not active_attempt(latest,job):
@@ -283,8 +325,9 @@ def direct_request(job,key,bot):
         return
     except HTTPError as err:
         note = f"{s.AGENTS[target]} 返回 HTTP {err.code}。请检查模型、授权和账户状态。"
-    except events.QuietWorker:
-        note = "连续 10 分钟未收到客户端进展，工作台已结束本次等待。请核对执行端后再重试。"
+    except events.QuietWorker as err:
+        stop_reason="agent_idle"
+        note = str(err)+" 已校验的镜头已保留。"
     except subprocess.TimeoutExpired:
         note = "本次调用已达 30 分钟上限，仍未收到完整回复。请先核对执行端。"
     except (TimeoutError,URLError):
@@ -304,6 +347,8 @@ def direct_request(job,key,bot):
         pending = s.read(db,"job",job["id"])
         if active_attempt(pending,job):
             pending.update({"status":"待核对","note":note,"ended":time.time()})
+            if stop_reason:
+                pending["stopReason"]=stop_reason
             s.put(db,"job",pending)
 
 
@@ -381,7 +426,17 @@ def dispatch(data,film_id=None):
     return s.public_job(job)
 
 
-def retry_job(data):
+def recoverable_format(job,film):
+    """Recover a legacy acknowledged format error once, never a lost/ambiguous receipt."""
+    return (job.get("mode")=="direct" and job.get("status")=="待核对" and not job.get("formatRecovery")
+            and job.get("workflow")=="director-v1" and job.get("outline") and job.get("completedShots",0)>0
+            and 0<job.get("sceneCount",0)-job["completedShots"]<=director.BATCH
+            and re.fullmatch(r"编导校验未通过。第 \d+ 镜未通过校验：请填写有效的画面动作，最多 220 字。",job.get("note",""))
+            and film and film.get("state")=="sample_running" and not film.get("sampleDeleted") and film.get("planPending")
+            and not film.get("planComplete") and film.get("draft")==job["key"] and film.get("assignment")==job["id"])
+
+
+def retry_job(data,known_format=False):
     if data.get("confirmed") is not True:
         raise ValueError("请先核对上次提交，再确认重新发送。")
     with config_lock:
@@ -404,13 +459,61 @@ def retry_job(data):
                 job.update(workflow="director-v1",snapshot=upgraded,artReview=True)
             if job.get("filmId"):
                 film=s.read(db,"film",job["filmId"])
+            else:
+                film=None
+            if known_format:
+                if not recoverable_format(job,film):
+                    raise ValueError("此任务不符合自动恢复条件。")
+                job["formatRecovery"]=True
+            if film:
                 s.record_event(job,"上次镜头委托等待核对",job.get("ended") or film.get("updated"))
             job.pop("ended",None)
+            job.pop("stopReason",None)
             job.update({"status":"提交中","started":time.time(),"note":""})
-            s.record_event(job,"已确认重新提交镜头委托",job["started"])
+            label=(f"已自动恢复，继续编导第 {job['completedShots']+1}–{job['sceneCount']} 镜"
+                   if known_format else "已确认重新提交镜头委托")
+            s.record_event(job,label,job["started"])
             s.put(db,"job",job)
         threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
     return s.public_job(job)
+
+
+def recover_legacy_format_jobs():
+    with s.database() as db:
+        candidates=[]
+        for row in db.execute("SELECT body FROM records WHERE kind='job' AND json_extract(body,'$.status')='待核对'"):
+            job=json.loads(row[0])
+            if job.get("filmId"):
+                hit=db.execute("SELECT body FROM records WHERE kind='film' AND id=?",(job["filmId"],)).fetchone()
+                if hit and recoverable_format(job,json.loads(hit[0])):
+                    candidates.append(job["id"])
+    for key in candidates:
+        try:
+            retry_job({"id":key,"confirmed":True},known_format=True)
+        except (ValueError,OSError,RuntimeError):
+            # Superseded drafts, retired providers and concurrently cancelled tasks stay stopped.
+            continue
+
+
+def stop_quiet_assignments():
+    now=time.time()
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for row in db.execute("""SELECT body FROM records WHERE kind='job' AND json_extract(body,'$.kind')='draft'
+            AND json_extract(body,'$.status') IN ('提交中','已领取')
+            AND updated < ?""",(now-events.AGENT_IDLE_SECONDS,)).fetchall():
+            job=json.loads(row[0])
+            mcp=job.get("claimedVia")=="mcp" and job["status"]=="已领取"
+            if not mcp and not (job["status"]=="提交中" and job.get("started")):
+                continue
+            last=max(job.get(k) or 0 for k in ("activityAt","started","claimed","receivedByClient"))
+            if now-last<=events.AGENT_IDLE_SECONDS:
+                continue
+            reason=(f"连续 {events.AGENT_IDLE_SECONDS} 秒未收到执行端进展，本次等待已停止。已校验的镜头已保留。"
+                    +(" 客户端可重新领取，继续交回本批。" if mcp else " 可以从当前步骤重试。"))
+            job.update(status="待核对",ended=now,note=reason,stopReason="client_idle" if mcp else "agent_idle")
+            s.record_event(job,"执行端反馈超时，本次等待已停止",now)
+            s.put(db,"job",job)
 
 
 def start_character(data):
@@ -517,7 +620,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path=="/api/health":
                 self.send_json({"app":"ip-agent-studio-v02","apiVersion":API_VERSION,"root":str(s.APP),"data":str(s.DATA)})
             elif re.fullmatch(r"/api/film/[a-f0-9]{32}",path):
-                self.send_json(films.status(path.rsplit("/",1)[1]))
+                record=films.status(path.rsplit("/",1)[1])
+                if record.get("sampleDeleted") and not record.get("fullUrl"):
+                    raise ValueError("这版小样已删除。可从项目列表打开原草稿。")
+                self.send_json(record)
             elif re.fullmatch(r"/films/[a-f0-9]{32}/(sample|full)\.mp4",path):
                 _,_,key,name=path.split("/")
                 record=films.status(key)
@@ -614,6 +720,7 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
                     "/api/film/start":start_film,"/api/film/approve":films.approve,"/api/film/accept-look":films.accept_look,
                     "/api/film/retry":lambda d:films.retry(d,asr,dispatch),
+                    "/api/film/delete-sample":sample_deletion.delete_sample,
                     "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
                     "/api/character/start":start_character, "/api/task/cancel":s.cancel_job,
                     "/api/task/claim":lambda d:character_jobs.claim(d.get("id"),d.get("retry") is True,d.get("client") is True),
@@ -632,12 +739,16 @@ class Handler(BaseHTTPRequestHandler):
 
 class StudioServer(ThreadingHTTPServer):
     next_agent_check=0.0
+    next_quiet_check=0.0
 
     def service_actions(self):
         now=time.monotonic()
         if now>=self.next_agent_check:
             self.next_agent_check=now+1.0
             try:
+                if now>=self.next_quiet_check:
+                    self.next_quiet_check=now+5.0
+                    stop_quiet_assignments()
                 films.advance_agents()
                 character_jobs.scan_inboxes()
             except sqlite3.OperationalError:
@@ -649,11 +760,13 @@ def main(open_browser=False,port=0):
     s.initialize()
     marker=s.DATA/"preview.json"
     previous_alive=False
+    previous_port=None
     if marker.is_file():
         try:
             old=json.loads(marker.read_text(encoding="utf-8"))
             origin=old["url"]
             if re.fullmatch(r"http://127\.0\.0\.1:\d+",origin):
+                previous_port=urlsplit(origin).port
                 with urlopen(origin+"/api/health",timeout=1) as r:
                     info=json.load(r)
                 if info["root"]==str(s.APP) and info["data"]==str(s.DATA):
@@ -664,7 +777,12 @@ def main(open_browser=False,port=0):
                     previous_alive=True
         except (OSError,ValueError,KeyError):
             pass
-    httpd=StudioServer(("127.0.0.1",port),Handler)
+    try:
+        httpd=StudioServer(("127.0.0.1",port or previous_port or 0),Handler)
+    except OSError:
+        if port or not previous_port:
+            raise
+        httpd=StudioServer(("127.0.0.1",0),Handler)
     films.recover(pending_only=previous_alive)
     if not previous_alive:
         with s.database() as db:
@@ -681,6 +799,7 @@ def main(open_browser=False,port=0):
     pending=marker.with_suffix("."+s.uid()+".tmp")
     pending.write_text(s.packed({"url":origin,"pid":os.getpid()}),encoding="utf-8")
     pending.replace(marker)
+    recover_legacy_format_jobs()
     if open_browser:
         webbrowser.open(origin)
     httpd.serve_forever()

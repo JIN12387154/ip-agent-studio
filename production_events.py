@@ -7,9 +7,57 @@ import tempfile
 import threading
 import time
 
+AGENT_IDLE_SECONDS = 180
+RENDER_IDLE_SECONDS = 300
+SILENCE_NOTICE_SECONDS = 45
+
 
 class QuietWorker(TimeoutError):
     pass
+
+
+def stage_progress(film, task, state):
+    """Only persisted production milestones or worker counters may advance a step."""
+    full=state in ("full_running","full_failed","complete")
+    verified=state=="complete"
+    render=film.get("renderProgress") or {}
+    if full:
+        steps=[("approve","小样已确认"),("render","绘制全片"),("verify","封装与校验"),("complete","全片可播放")]
+        assembled=any("合成声音并校验全片" in e["label"] for e in film.get("activity",[]) if e["at"]>=(film.get("approved") or 0))
+        current=3 if verified else (2 if assembled else 1)
+    else:
+        render_label="绘制片头" if film.get("sampleMode")=="opening" or (not film.get("sampleMode") and film.get("sampleHash") and not film.get("sampleSegments")) else "绘制关键片段"
+        steps=[("prepare","读取素材"),("outline","拆解全片"),("directions","编排镜头"),("render",render_label),("review","审看有声小样")]
+        ready=state=="sample_ready"
+        if ready:
+            current=4
+        elif film.get("planComplete") or (film.get("snapshot") and not film.get("planner")):
+            current=3
+        elif task.get("sceneCount"):
+            current=2
+        elif task:
+            current=1
+        else:
+            current=0
+    stopped=state in ("needs_attention","sample_failed","full_failed")
+    waiting=state in ("awaiting_agent","sample_ready","look_review")
+    result=[]
+    for i,(key,label) in enumerate(steps):
+        status=("done" if i<current or verified else "pending" if i>current else
+                "stopped" if stopped else "waiting" if waiting else "active")
+        step={"key":key,"label":label,"state":status}
+        if key=="directions" and task.get("sceneCount"):
+            step.update(done=task.get("completedShots",0),total=task["sceneCount"])
+        if key=="render" and render.get("total"):
+            step.update(done=render["done"],total=render["total"])
+        result.append(step)
+    stall=None
+    if state=="sample_running" and film.get("planPending") and not film.get("planComplete") and (
+            task.get("status")=="提交中" or task.get("claimedVia")=="mcp"):
+        stall=AGENT_IDLE_SECONDS
+    elif state in ("sample_running","full_running") and (render or "编码" in film.get("phase","")):
+        stall=RENDER_IDLE_SECONDS
+    return {"steps":result,"stallAfter":stall,"silenceAfter":SILENCE_NOTICE_SECONDS}
 
 
 def follow(command, folder, on_line, *, source=b"", log=None, env=None, timeout, idle_timeout=None, current=None):
@@ -39,7 +87,7 @@ def follow(command, folder, on_line, *, source=b"", log=None, env=None, timeout,
                 if now - started >= timeout:
                     raise subprocess.TimeoutExpired(command, timeout)
                 if idle_timeout and now - last_event >= idle_timeout:
-                    raise QuietWorker("等待执行端反馈超时")
+                    raise QuietWorker(f"连续 {idle_timeout:g} 秒没有收到新的执行进度，已停止本轮执行。")
                 if current and now >= next_check:
                     if not current():
                         raise InterruptedError("委托已结束")

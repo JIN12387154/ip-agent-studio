@@ -24,6 +24,7 @@ const paths = {
   upload: "M12 16V5 M7 10l5-5 5 5 M4 19h16",
   download: "M12 4v11 M7 10l5 5 5-5 M4 19h16",
   refresh: "M20 12a8 8 0 1 1-2.3-5.6 M20 4v5h-5",
+  trash: "M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 10v7 M14 10v7",
   spark: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z",
   prev: "M15 6l-6 6 6 6",
   next: "M9 6l6 6-6 6"
@@ -66,9 +67,9 @@ const connectTitle = k => providers[k]?.name || "本地 MCP";
 
 const statusLabel = {
   sample_running: "小样制作中",
-  needs_attention: "委托待核对",
+  needs_attention: "制作已暂停",
   awaiting_agent: "等待客户端领取",
-  look_review: "待审美校样",
+  look_review: "等待生成小样",
   sample_ready: "待确认小样",
   full_running: "全片制作中",
   complete: "全片已生成",
@@ -139,11 +140,12 @@ function allProjects() {
   const seen = new Set();
   const items = [];
   for (const f of films) {
-    if (f.draft && seen.has(f.draft)) continue;
     if (f.draft) seen.add(f.draft);
     items.push({
       id: f.id,
       kind: "film",
+      deleteMode: f.deleteMode,
+      rev: f.rev,
       state: f.state,
       title: f.title,
       url: "film/" + f.id,
@@ -313,18 +315,20 @@ function cards(mode = "show-template", selected = "") {
   ).join("")}</div>`;
 }
 
-function renderProjectList(items, limit = Infinity, emptyText = "制作的项目会保存在这里。") {
+function renderProjectList(items, limit = Infinity, emptyText = "制作的项目会保存在这里。", manage = false) {
   const sliced = items.slice(0, limit);
   if (!sliced.length) return `<div class="empty">${esc(emptyText)}</div>`;
   return `<div class="list">${sliced.map(j => {
     const isWide = j.aspect === "16:9";
-    return `<a class="list-row" style="text-decoration:none" href="#${j.url}">
+    const remove = manage && j.deleteMode ? act("remove-proof","删除小样","proof-delete",j.id,"trash") : "";
+    return `<div class="project-list-item"><a class="list-row" style="text-decoration:none" href="#${j.url}">
       <div class="row grow">
         <span class="project-badge" title="${aspectLabel(j.aspect)}"><i class="ratio-mini ${isWide ? "wide" : "tall"}"></i></span>
         <div class="grow">
           <b>${esc(j.title)}</b>
           <div class="project-meta">
             <span>${aspectLabel(j.aspect)}</span>
+            ${j.rev ? `<span>· v${esc(j.rev)}</span>` : ""}
             ${j.time ? `<span>· 更新于 ${timestamp(j.time)}</span>` : ""}
           </div>
         </div>
@@ -333,7 +337,7 @@ function renderProjectList(items, limit = Infinity, emptyText = "制作的项目
         <span class="state ${j.tone}">${esc(j.statusText)}</span>
         <span class="row-arrow">${icon("arrow")}</span>
       </div>
-    </a>`;
+    </a>${remove}</div>`;
   }).join("")}</div>`;
 }
 
@@ -354,7 +358,7 @@ function home() {
         <div class="cover-copy">
           <span class="cover-label">当前主持人 · ${esc(ip.name)}</span>
           <h2>${esc(ip.name)}的创作间</h2>
-          <p>写一段口播或上传录音视频，先出 10 秒带声音小样，确认满意后再渲染全片。</p>
+          <p>写一段口播或上传录音视频，先看关键片段的有声小样，满意后再渲染全片。</p>
           <div class="cover-actions">
             ${act("new-draft", `开始制作项目 ${icon("arrow")}`, "btn lime start-project", ip.id, "film")}
             ${link("ip", "管理角色档案", "btn on-dark", "host")}
@@ -401,7 +405,7 @@ function newBuild(ip = currentIp, series = null, template = "paper") {
     title: "",
     text: "",
     source: "text",
-    reviewLook: false,
+    sampleMode: "highlights",
     media: null,
     plannerTarget: defaultPlanner(),
     selectedPlanner: null,
@@ -484,11 +488,11 @@ function buildSummaryInner() {
     </div>
     <div class="flow-steps">
       <div class="flow-item"><span class="flow-dot">1</span><div><b>拆解全片，按风格编导</b><p>模型先读完整期，再把每镜的主体、动作和结果交给代码绘制。</p></div></div>
-      <div class="flow-item"><span class="flow-dot">2</span><div><b>播放开头最多 10 秒的小样</b><p>检查角色、画面、字幕和声音。</p></div></div>
+      <div class="flow-item"><span class="flow-dot">2</span><div><b>自动制作${build.sampleMode === "opening" ? "片头" : "关键片段"}有声小样</b><p>分镜完成后直接渲染，可查看逐步进度。</p></div></div>
       <div class="flow-item secondary"><span class="flow-dot">3</span><div><b>确认后再渲染全片</b><p>沿用小样的分镜、画幅和原声时间线。</p></div></div>
     </div>
     <p class="form-error" id="page-error" role="alert"></p>
-    ${act("build", build.reviewLook && build.plannerTarget!=="local" ? "先制作审美校样" : "开始制作视频小样", "btn primary make-sample", "", "film")}`;
+    ${act("build", "开始制作视频小样", "btn primary make-sample", "", "film")}`;
 }
 
 function updateBuildSummary() {
@@ -502,7 +506,7 @@ function updateBuildSummary() {
 function compose() {
   if (!build) newBuild();
   const srs = state.series.find(s => s.id === build.series);
-  return title(srs ? `${srs.name} · 新一集` : "制作项目", "按三步填写内容与风格，先生成开头 10 秒有声小样。", link("home", "返回创作台", "btn sm", "back")) +
+  return title(srs ? `${srs.name} · 新一集` : "制作项目", "选好内容、模型和风格，工作台会自动编导并制作有声小样。", link("home", "返回创作台", "btn sm", "back")) +
     `<div class="columns">
       <div class="panel pad form">
         <div class="form-step">
@@ -531,6 +535,12 @@ function compose() {
           </div>
           ${cards("pick-template", build.template)}
         </div>
+        <fieldset class="sample-choice"><legend>小样取哪一段？</legend>
+          <div>${[
+            ["highlights","关键片段集锦","从开场、讲解重点和结果中选段","film"],
+            ["opening","只看片头","连续播放开头最多 10 秒","play"]
+          ].map(([value,label,help,ico])=>`<label><input type="radio" name="sample-mode" value="${value}" ${build.sampleMode===value?"checked":""}><span class="choice-icon">${icon(ico)}</span><span><strong>${label}</strong><small>${help}</small></span></label>`).join("")}</div>
+        </fieldset>
       </div>
       <aside class="summary-sticky">
         <div class="panel summary-card" id="build-summary">${buildSummaryInner()}</div>
@@ -544,7 +554,7 @@ function captureBuild() {
   build.aspect = document.querySelector('input[name="build-aspect"]:checked')?.value || build.aspect;
   if ($("build-text")) build.text = $("build-text").value;
   if ($("share-frames")) build.shareFrames = $("share-frames").checked;
-  if ($("review-look")) build.reviewLook = $("review-look").checked;
+  build.sampleMode = document.querySelector('input[name="sample-mode"]:checked')?.value || build.sampleMode;
 }
 
 // ==========================================================================
@@ -684,7 +694,7 @@ function library() {
           `<button type="button" class="filter-pill ${libraryFilter === k ? "on" : ""}" data-act="filter-library" data-value="${k}">${n}<span>${counts[k]}</span></button>`
         ).join("")}</div>
       </div>
-      ${renderProjectList(filtered, Infinity, libraryFilter === "all" ? "制作的项目会保存在这里。" : "当前筛选条件下暂无项目。")}
+      ${renderProjectList(filtered, Infinity, libraryFilter === "all" ? "制作的项目会保存在这里。" : "当前筛选条件下暂无项目。", true)}
     </section>`;
 }
 
@@ -1011,7 +1021,7 @@ function filmStepper(st) {
   else if (st === "complete") { s1 = "done"; s2 = "done"; s3 = "done"; }
 
   const steps = [
-    [s1, "1", st==="look_review"?"审看美术校样":"生成视频小样", st==="look_review"?"检查开场、难点和可见结果":"开头 10 秒配音与动画"],
+    [s1, "1", "制作有声小样", "分镜完成后自动渲染"],
     [s2, "2", "审看小样效果", "检查画面、声音和字幕"],
     [s3, "3", "输出完整成片", "确认后沿用原配置渲染"]
   ];
@@ -1046,9 +1056,10 @@ function activityPanel(f) {
   return `<section class="film-activity${warn ? " attention" : ""}" aria-label="制作动态">
     <div class="activity-head"><div><span class="activity-caption">制作动态</span>
       <h3 id="activity-title" role="status"></h3></div><small id="activity-elapsed"></small></div>
+    <ol id="production-steps" class="production-steps" aria-label="实际制作进度"></ol>
     <p id="activity-detail"></p><p id="activity-silence" class="activity-notice" role="status" hidden></p>
     <div id="activity-frames" hidden><span id="frame-count"></span><progress aria-label="当前渲染阶段的帧数"></progress></div>
-    <div class="activity-foot"><details id="activity-history" ${watchingFilm(f) ? "open" : ""}><summary>制作记录</summary>
+    <div class="activity-foot"><details id="activity-history"><summary>查看制作记录</summary>
       <ol id="activity-events" aria-label="最近反馈在前"></ol></details><small id="activity-last"></small></div>
   </section>`;
 }
@@ -1065,9 +1076,22 @@ function paintFilmActivity(f, offline = false) {
   setText("activity-elapsed", (live ? "已用 " : "本次用时 ") + filmDuration(end - p.started));
   const age = Math.max(0, p.now - p.lastAt);
   setText("activity-last", "最近反馈 " + filmClock(p.lastAt) + (live && age >= 5 ? " · " + filmDuration(age) + "前" : ""));
-  const quiet = f.state.endsWith("_running") && age >= 45;
+  const quiet = f.state.endsWith("_running") && age >= (p.silenceAfter || 45);
+  const stages = $("production-steps");
+  const stamp = JSON.stringify([p.steps, offline, quiet]);
+  if (stamp !== stages.dataset.stamp) {
+    const names = {done:"已完成",active:"进行中",pending:"未开始",waiting:"等待中",stopped:"已停止"};
+    stages.innerHTML = (p.steps || []).map((step, i) => {
+      const active = step.state === "active";
+      const stale = active && (offline || quiet);
+      const label = stale ? (offline ? "连接中断" : "等待新反馈") : names[step.state];
+      const count = Number.isFinite(step.done) && step.total > 0 ? ` · ${step.done}/${step.total}` : "";
+      return `<li data-state="${stale ? "waiting" : esc(step.state)}" ${active ? 'aria-current="step"' : ""}><span class="node" aria-hidden="true">${step.state==="done"?"✓":step.state==="stopped"?"!":i+1}</span><div><b>${esc(step.label)}</b><small>${esc(label || "")}${count}</small></div></li>`;
+    }).join("");
+    stages.dataset.stamp = stamp;
+  }
   const message = offline ? "暂时连不上本机工作台，正在重连。这里保留了上一次的制作记录。"
-    : quiet ? "执行端暂时没有新反馈，工作台仍在等待。可以离开此页，稍后再看。" : "";
+    : quiet ? `最近 ${filmDuration(age)} 没有新的执行反馈。${p.stallAfter ? "本阶段连续 "+filmDuration(p.stallAfter)+" 无反馈会自动暂停。" : "正在等执行端回执。"}` : "";
   setText("activity-silence", message);
   $("activity-silence").hidden = !message;
   const badge = $("film-badge");
@@ -1095,19 +1119,24 @@ function reviewView() {
   const meta = `${aspectLabel(f.aspect)} · ${width} × ${height} · 30 fps` + (f.planner ? " · 分镜 " + plannerName(f.planner) : "");
   const term = full ? "完整视频" : "视频小样";
   const bad = f.state.endsWith("_failed");
+  let elapsedFrames = 0;
+  const ranges = !full && url && (f.sampleSegments || []).map(seg => {
+    const offset = elapsedFrames / 30;
+    elapsedFrames += seg.endFrame - seg.startFrame;
+    return act("sample-seek", `第 ${Number(seg.shot)} 镜 · 原片 ${seconds(seg.startFrame/30)}`, "btn sm", offset, "play");
+  }).join("");
 
   const content = url
-    ? `<div class="theater"><video class="proof-video ${width < height ? "vertical" : "horizontal"}" src="${esc(url)}" controls playsinline preload="metadata" aria-label="${term}"></video></div>`
+    ? `<div class="theater"><video class="proof-video ${width < height ? "vertical" : "horizontal"}" src="${esc(url)}" controls playsinline preload="metadata" aria-label="${term}"></video></div>${ranges ? `<nav class="sample-chapters" aria-label="小样片段"><b>小样选段</b>${ranges}</nav>` : ""}`
     : "";
 
   let primaryControls = "";
   let secondaryControls = "";
-  if (f.hasLookboard && (!f.reviewLook || f.state!=="sample_running" || f.lookAccepted)) {
-    const cls=f.state==="look_review"?"btn primary":"btn";
-    primaryControls+=`<a class="${cls}" href="/lookbook.html?film=${encodeURIComponent(f.id)}">审看美术校样</a>`;
+  if (f.hasLookboard) {
+    secondaryControls+=`<a class="btn" href="/lookbook.html?film=${encodeURIComponent(f.id)}">查看分镜画面</a>`;
   }
   if (f.planPending) {
-    if (f.current && f.progress.canRetryAgent) primaryControls += act("retry-modal", "核对后重试", "btn primary", f.assignment, "refresh");
+    if (f.current && f.progress.canRetryAgent) primaryControls += act("retry-modal", "重试未完成的委托", "btn primary", f.assignment, "refresh");
     if (f.state === "awaiting_agent") primaryControls += act("task-handoff", "查看领取指令", "btn primary", f.assignment);
     secondaryControls += link("agents", "查看模型委托", "btn");
     if (f.assignment && !f.planComplete) secondaryControls += act("cancel-task","取消委托","textlink",f.assignment);
@@ -1142,7 +1171,7 @@ function reviewView() {
         ${f.sampleUrl ? `<div class="review-info"><span>小样 ${f.sampleSeconds.toFixed(1)} 秒 · 全片 ${f.total.toFixed(1)} 秒</span></div>` : ""}
         <div class="actions">${primaryControls}${secondaryControls}</div>
       </div>` : ""}
-      ${!f.current ? `<div class="notice warn">${f.state==="look_review"?"校样会显示刚修订的镜头。请审看后采用当前方向。":"草稿内容已发生修改。生成全片前，请先制作并审看最新版本的小样。"}</div>` : ""}
+      ${!f.current ? `<div class="notice warn">草稿已有修改，生成全片前请制作最新版本的小样。</div>` : ""}
       <p class="form-error" id="page-error"></p>
     </section>`;
 }
@@ -1155,6 +1184,9 @@ function watchFilm(key, turn) {
       const next = await api("/api/film/" + key, undefined, {signal: AbortSignal.timeout(8000)});
       if (turn !== routeTurn) return;
       const changed = ["state","current","assignment","planComplete","planPending","sampleUrl","fullUrl"].some(k => film[k] !== next[k]);
+      if (next.state !== film.state && (next.state==="needs_attention" || next.state.endsWith("_failed"))) {
+        note("制作已停止 · " + (next.progress.detail || next.progress.title));
+      }
       film = next;
       if (changed) shell("film", reviewView());
       paintFilmActivity(film);
@@ -1289,6 +1321,19 @@ async function handleSourceFile(file) {
 
 async function action(name, value, el) {
   if (name === "close") { closeModal(); return; }
+  if (name === "remove-proof") {
+    const f = state.films.find(item => item.id === value);
+    if (!f?.deleteMode) throw Error("制作状态已变化，请刷新项目列表。");
+    const effects = f.deleteMode === "cancel" ? "将同时取消这次分镜委托。" : f.deleteMode === "stop" ? "确认后会立即移出小样列表，后台释放文件后自动清理。" : "";
+    const keep = f.state === "complete" ? "完整成片、草稿和原素材会保留。" : "草稿和原素材会保留，可以重新制作。";
+    modal("删除这版小样？",`<div class="stack"><p><b>${esc(f.title)}</b> · ${aspectLabel(f.aspect)} · ${timestamp(f.updated)}</p><p class="small">${effects}${keep}</p><div class="actions">${act("close","保留小样","btn")}${act("confirm-remove-proof","确认删除","btn proof-danger",f.id+"|"+f.deleteMode)}</div></div>`);
+    return;
+  }
+  if (name === "confirm-remove-proof") {
+    const [id, mode] = value.split("|");
+    await api("/api/film/delete-sample",{id,mode,confirmed:true});
+    closeModal(); await refresh(); await render(); note("这版小样已删除"); return;
+  }
   if (name === "use-agent") {
     if (!build) newBuild();
     build.plannerTarget = value;
@@ -1304,6 +1349,11 @@ async function action(name, value, el) {
   if (name === "new-draft") { newBuild(value || currentIp); go("create"); return; }
   if (name === "show-template") { templateDialog(value); return; }
   if (name === "sample") { modal(paperExcerpt.title, paperPlayer()); return; }
+  if (name === "sample-seek") {
+    const player = document.querySelector(".proof-video");
+    if (player) { player.currentTime = Number(value); await player.play(); }
+    return;
+  }
   if (name === "open-original-demo") {
     const vertical = value === "return-receipt";
     const selected = vertical ? "return-receipt" : "recording-headroom";
@@ -1343,7 +1393,7 @@ async function action(name, value, el) {
     if (!planner && !build.demo) throw Error("请选择编导模型。未接入时，可从「Agent 与 API」连接现有客户端。");
     if (planner && $("share-frames")?.checked) planner.shareFrames=true;
     const {plannerTarget, selectedPlanner, ...input} = build;
-    const job = await api("/api/film/start", { ...input, reviewLook:Boolean(planner && build.reviewLook), title: t, media: build.media?.id, planner, localTemplate:!planner && !!build.demo, confirmed: Boolean(planner) });
+    const job = await api("/api/film/start", { ...input, title: t, media: build.media?.id, planner, localTemplate:!planner && !!build.demo, confirmed: Boolean(planner) });
     currentIp = build.ip; build = null; await refresh(); go("film/" + job.id); return;
   }
   if (name === "proof-draft" || name === "latest-proof") {
@@ -1353,7 +1403,7 @@ async function action(name, value, el) {
       if (pending) { go("film/"+pending.filmId); return; }
       assignDialog(d.id,true); return;
     }
-    const j = await api("/api/film/start", { draft: d.id, rev: d.rev, request: crypto.randomUUID() });
+    const j = await api("/api/film/start", { draft: d.id, rev: d.rev, sampleMode: name === "latest-proof" ? film.sampleMode || "highlights" : "highlights", request: crypto.randomUUID() });
     await refresh(); go("film/" + j.id); return;
   }
   if (name === "approve-film") {
@@ -1371,7 +1421,7 @@ async function action(name, value, el) {
   }
   if (name === "create-variant") {
     const d = await api("/api/draft/" + film.draft);
-    const j = await api("/api/film/start", { draft: d.id, rev: d.rev, aspect: value, request: crypto.randomUUID() });
+    const j = await api("/api/film/start", { draft: d.id, rev: d.rev, aspect: value, sampleMode: film.sampleMode || "highlights", request: crypto.randomUUID() });
     await refresh(); go("film/" + j.id); return;
   }
   if (name === "add-ip") { ipEdit = { id: "", name: "", bio: "", look: "", tone: "", views: {} }; await render(); return; }
@@ -1545,7 +1595,7 @@ document.addEventListener("change", async e => {
     await render();
     return;
   }
-  if (el.id==="review-look") { captureBuild();updateBuildSummary();return; }
+  if (el.name==="sample-mode") { updateBuildSummary();return; }
   if (el.id==="shot-framing") {
     try {
       const plan=directionInput() || currentShotPreview().direction;
@@ -1650,7 +1700,7 @@ document.addEventListener("toggle",e=>{
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 8) {
+    if ((state.apiVersion || 0) < 9) {
       const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
       if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
         location.replace(upgraded + location.search + location.hash);
@@ -1676,13 +1726,23 @@ boot();
 
 let checkingTasks = false;
 setInterval(async () => {
-  if (checkingTasks || !state || route() !== "agents" || dialog.open || document.hidden) return;
+  if (checkingTasks || !state || dialog.open || document.hidden) return;
+  const area = route().split("/")[0];
+  if (area==="film" || (area!=="agents" && !(state.films || []).some(f => f.state.endsWith("_running") || f.state==="awaiting_agent"))) return;
   checkingTasks = true;
   try {
     const latest = await api("/api/state");
-    if (route() !== "agents" || dialog.open) return;
-    const changed = JSON.stringify([latest.jobs, latest.receipts]) !== JSON.stringify([state.jobs, state.receipts]);
-    if (changed) { state = latest; await render(); }
+    if (route().split("/")[0] !== area || dialog.open) return;
+    const paused = latest.films.find(f => (f.state==="needs_attention" || f.state.endsWith("_failed")) &&
+      state.films.some(old=>old.id===f.id && old.state!==f.state));
+    const changed = area==="agents"
+      ? JSON.stringify([latest.jobs,latest.receipts]) !== JSON.stringify([state.jobs,state.receipts])
+      : JSON.stringify(latest.films.map(f=>[f.id,f.state])) !== JSON.stringify(state.films.map(f=>[f.id,f.state]));
+    if (area==="agents" || area==="home" || area==="library") {
+      state=latest;
+      if (changed) { const y=scrollY;await render();window.scrollTo(0,y); }
+    } else { state.films=latest.films; }
+    if (paused) note("《"+paused.title+"》制作已暂停，可在项目列表查看原因。");
   } catch {}
   finally { checkingTasks = false; }
 }, 5000);

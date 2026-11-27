@@ -191,9 +191,20 @@ def read_srt(source):
     return segments
 
 
-def create_draft(data):
+class DeletedSample(ValueError):
+    """The owner deleted this proof while a worker was still active."""
+
+
+def check_sample(film):
+    if film.get("sampleDeleted"):
+        raise DeletedSample("这版小样已删除。")
+
+
+def create_draft(data,film_id=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if film_id:
+            check_sample(read(db,"film",film_id))
         ip = read(db, "ip", data.get("ip"))
         template = enum(data.get("template"), [t["id"] for t in TEMPLATES], "模板")
         aspect = enum(data.get("aspect", "9:16"), ["9:16", "16:9"], "画幅")
@@ -293,6 +304,9 @@ def queue(kind, key, target, mode="queue", model="", film_id=None, directed=Fals
         raise ValueError("这个 API 支持文字分镜。角色出图请选择支持交付图片的客户端。")
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if film_id:
+            film=read(db,"film",film_id)
+            check_sample(film)
         item = read(db, kind, key)
         for job in rows(db, "job"):
             same_assignment = (job["kind"] == kind and job["key"] == key and job["rev"] == item["rev"]
@@ -305,7 +319,6 @@ def queue(kind, key, target, mode="queue", model="", film_id=None, directed=Fals
             "created": time.time(), "note": "", "snapshot": item,
             **({"workflow":"director-v1","shareFrames":share_frames is True,"artReview":art_review} if directed and kind=="draft" else {})})
         if film_id:
-            film=read(db,"film",film_id)
             check_rev(item,film["rev"])
             if film["draft"]!=key:
                 raise ValueError("本期委托与草稿不匹配。")
@@ -339,7 +352,8 @@ def claim_job(key, target, via, model_used="", retry=False):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         job = matching_job(db, key, target)
-        restart = retry and job.get("claimedVia")=="cli" and job["status"]=="待核对"
+        restart = job["status"]=="待核对" and ((retry and job.get("claimedVia")=="cli")
+                   or (via=="mcp" and job.get("stopReason")=="client_idle"))
         if job.get("mode", "queue") != "queue" or (job["status"] not in ("待领取", "已领取") and not restart):
             raise ValueError("这项任务当前无法领取。")
         check_rev(read(db, job["kind"], job["key"]), job["rev"])
@@ -352,10 +366,14 @@ def claim_job(key, target, via, model_used="", retry=False):
             job["reportedModel"] = reported_model(job, model_used)
         if first:
             job.update(status="已领取", claimed=time.time(), claimedVia=via, note="")
+            job.pop("stopReason",None)
+            job.pop("ended",None)
         elif via == "mcp" and job.get("claimedVia") == "handoff":
             job["claimedVia"] = via
         if job.get("filmId") and via == "mcp" and not job.get("receivedByClient"):
             job["receivedByClient"] = time.time()
+        if via=="mcp" and job["kind"]=="draft":
+            record_event(job,"客户端已读取当前编导步骤")
         put(db, "job", job)
         return job, first
 
@@ -467,7 +485,7 @@ def save_directed_batch(db,job,changes,model_used):
     start=changes[0].get("index") if isinstance(changes,list) and changes and isinstance(changes[0],dict) else None
     if type(start) is not int or not 0 <= start <= done:
         raise ValueError(f"下一批应从索引 {done} 开始。")
-    batch=director.directions_for(changes,start,job["sceneCount"])
+    batch=director.directions_for(director.normalize_actions(changes,job["outline"]["scenes"]),start,job["sceneCount"])
     for frame in job["outline"].get("art",{}).get("frames",[]):
         offset=frame["shot"]-1-start
         if 0<=offset<len(batch):
