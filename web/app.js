@@ -66,6 +66,9 @@ const connectTitle = k => providers[k]?.name || "本地 MCP";
 
 const statusLabel = {
   sample_running: "小样制作中",
+  needs_attention: "委托待核对",
+  awaiting_agent: "等待客户端领取",
+  look_review: "待审美校样",
   sample_ready: "待确认小样",
   full_running: "全片制作中",
   complete: "全片已生成",
@@ -115,6 +118,7 @@ function agentStatus(k) {
 // 统一计算项目/视频状态的语义颜色
 function filmTone(st) {
   if (st === "complete") return "ok";
+  if (st === "needs_attention" || st === "awaiting_agent" || st === "look_review") return "ready";
   if (st === "sample_ready") return "ready";
   if (st === "sample_running" || st === "full_running") return "running";
   if (st === "sample_failed" || st === "full_failed") return "error";
@@ -389,7 +393,6 @@ function home() {
 // ==========================================================================
 
 function newBuild(ip = currentIp, series = null, template = "paper") {
-  const lastAgent = modelPreference("agent");
   build = {
     ip: series?.ip || ip || state.ips[0].id,
     series: series?.id || "",
@@ -398,8 +401,9 @@ function newBuild(ip = currentIp, series = null, template = "paper") {
     title: "",
     text: "",
     source: "text",
+    reviewLook: false,
     media: null,
-    plannerTarget: hasPlanner(lastAgent) ? lastAgent : "local",
+    plannerTarget: defaultPlanner(),
     selectedPlanner: null,
     request: crypto.randomUUID()
   };
@@ -479,11 +483,12 @@ function buildSummaryInner() {
       <div class="summary-row"><span>内容来源</span><b>${esc(sourceSummary)}</b></div>
     </div>
     <div class="flow-steps">
-      <div class="flow-item"><span class="flow-dot">1</span><div><b>先出 10 秒视频小样</b><p>生成带声音与字幕的 MP4，快速检查画风、声音和角色站位。</p></div></div>
-      <div class="flow-item secondary"><span class="flow-dot">2</span><div><b>确认后再渲染全片</b><p>满意后一键渲染至结尾；也可随时调整镜头或切换横竖画幅。</p></div></div>
+      <div class="flow-item"><span class="flow-dot">1</span><div><b>拆解全片，按风格编导</b><p>模型先读完整期，再把每镜的主体、动作和结果交给代码绘制。</p></div></div>
+      <div class="flow-item"><span class="flow-dot">2</span><div><b>播放开头最多 10 秒的小样</b><p>检查角色、画面、字幕和声音。</p></div></div>
+      <div class="flow-item secondary"><span class="flow-dot">3</span><div><b>确认后再渲染全片</b><p>沿用小样的分镜、画幅和原声时间线。</p></div></div>
     </div>
     <p class="form-error" id="page-error" role="alert"></p>
-    ${act("build", "开始制作视频小样", "btn primary make-sample", "", "film")}`;
+    ${act("build", build.reviewLook && build.plannerTarget!=="local" ? "先制作审美校样" : "开始制作视频小样", "btn primary make-sample", "", "film")}`;
 }
 
 function updateBuildSummary() {
@@ -538,6 +543,8 @@ function captureBuild() {
   build.title = $("build-title").value;
   build.aspect = document.querySelector('input[name="build-aspect"]:checked')?.value || build.aspect;
   if ($("build-text")) build.text = $("build-text").value;
+  if ($("share-frames")) build.shareFrames = $("share-frames").checked;
+  if ($("review-look")) build.reviewLook = $("review-look").checked;
 }
 
 // ==========================================================================
@@ -631,6 +638,8 @@ function library() {
     all: projects.length,
     sample_ready: projects.filter(p => p.state === "sample_ready").length,
     running: projects.filter(p => p.state === "sample_running" || p.state === "full_running").length,
+    needs_attention: projects.filter(p => p.state === "needs_attention").length,
+    awaiting_agent: projects.filter(p => p.state === "awaiting_agent").length,
     complete: projects.filter(p => p.state === "complete").length,
     draft: projects.filter(p => p.state === "draft").length
   };
@@ -644,6 +653,7 @@ function library() {
     ["all", "全部"],
     ["sample_ready", "待确认小样"],
     ["running", "制作中"],
+    ...["needs_attention","awaiting_agent"].filter(key => counts[key]).map(key => [key, statusLabel[key]]),
     ["complete", "全片已生成"],
     ["draft", "仅草稿"]
   ];
@@ -775,16 +785,24 @@ function templateDialog(id) {
 // 镜头编辑页 (#draft/:key)
 // ==========================================================================
 
+function rawDraft(d) {
+  return !d.director && !d.planner && d.shots.some(s=>!["manual","agent"].includes(s.directionSource));
+}
+
 function editorView() {
   const d = draft;
-  return title(d.title, `镜头编辑 · v${d.rev} · ${d.by} · ${aspectLabel(d.aspect)}`,
+  const raw=rawDraft(d);
+  const lookId=new URLSearchParams(route().split("?")[1]).get("look");
+  const fromLook=/^[a-f0-9]{32}$/.test(lookId||"");
+  return title(d.title, `${raw ? "原始素材" : "镜头编辑"} · v${d.rev} · ${raw ? "待模型编导" : d.by} · ${aspectLabel(d.aspect)}`,
     `<div class="draft-menu">
-      ${act("proof-draft", "制作这版视频小样", "btn primary", "", "film")}
+      ${fromLook ? `<a class="btn primary" href="/lookbook.html?film=${lookId}">返回美术校样</a>` : act("proof-draft", raw ? "模型编导并制作小样" : "制作这版视频小样", "btn primary", "", "film")}
       ${act("assign", "交给 Agent", "btn", "", "plug")}
       ${act("series-modal", "存为栏目", "btn")}
       ${act("export", "导出分镜稿", "btn", "", "download")}
     </div>`) +
-    `<div class="editor">
+    `${d.director ? `<div class="notice"><b>${esc(templateName(d.template))} · 全片编导</b>　${esc(d.director.theme)}<br>${d.director.sourceCount} 段原话编为 ${d.shots.length} 镜</div>` : ""}
+    <div class="editor">
       <section class="panel viewer">
         <div class="monitor-bar">
           <span class="monitor-pill">${esc(templateName(d.template))} · ${esc(d.aspect)}</span>
@@ -801,19 +819,19 @@ function editorView() {
           <input aria-label="分镜时间" id="scrub" type="range" min="0" step=".05" max="${duration()}">
         </div>
         <div class="monitor-foot">
-          <span>布局预演用于校验角色站位、字幕节奏和动效方向</span>
-          <span>共 ${d.shots.length} 镜</span>
+          <span>${raw ? "原始素材按字幕定位，模型会跨字幕段安排画面。" : "用本镜的可执行指令预演角色、物件与动作"}</span>
+          <span>共 ${d.shots.length} ${raw ? "段原话" : "镜"}</span>
         </div>
       </section>
       <section class="panel pad form">
         <div class="section-head" style="margin-bottom:0">
-          <h2 class="subhead" style="font-size:17px">逐镜修改</h2>
+          <h2 class="subhead" style="font-size:17px">${raw?"全片素材拆分":"逐镜修改"}</h2>
           <span class="small">点击镜头即可定位并编辑</span>
         </div>
         <div class="shot-list" id="shot-list">${d.shots.map((a, i) =>
           `<button type="button" data-act="shot" data-value="${i}">
             <span class="code-num">${String(i + 1).padStart(2, "0")}</span>
-            <span class="shot-text">${esc(a.text)}</span>
+            <span class="shot-text">${esc(a.directionSource==="agent" && a.direction?.title || a.text)}</span>
             <span class="shot-tags mono">${a.start.toFixed(1)}s · ${esc(motionNames[a.motion || "enter"] || "推入")}</span>
           </button>`
         ).join("")}</div>
@@ -844,22 +862,37 @@ function currentShotPreview() {
 
 function paintStage(animate = false) {
   const s = currentShotPreview(), ip = draft.host, img = ip.views.front;
+  if (rawDraft(draft) && draft.source==="video") {
+    const wrap=$("stage-wrap");
+    if (!$("source-preview")) wrap.innerHTML=`<div class="stage source-stage" style="--ar:${draft.aspect.replace(":","/")}"><video id="source-preview" src="/media/${esc(draft.media.file)}" preload="auto" muted playsinline></video><span class="source-legend">原视频素材</span></div>`;
+    const video=$("source-preview");
+    drawShotParts=t=>{if(video.readyState && Math.abs(video.currentTime-t)>.2)video.currentTime=t;};
+    video.onloadedmetadata=()=>drawShotParts?.(clock);
+    drawShotParts(clock);
+    return;
+  }
   const showText = !draft.timed || (clock >= s.start && clock < s.end);
   const ratio = /黑边|画布比例|九比十六/.test(draft.title+draft.shots.map(x => x.text).join("")) && /黑边|画布|横屏|竖屏|九比十六|画面边缘/.test(s.text);
-  const paper = draft.template==="paper" && state.paperExtension;
-  const directed = s.direction && (s.directionSource!=="preset" || (!ratio && !paper));
+  const directed = s.direction && (s.directionSource!=="preset" || !ratio);
   drawShotParts = null;
   $("stage-wrap").innerHTML = `<div class="stage ${esc(draft.template)} motion-${esc(s.motion || "enter")}${ratio ? " ratio-lesson" : ""}${draft.aspect === "16:9" ? " wide" : ""}${animate ? " animate" : ""}" style="--ar:${draft.aspect.replace(":", "/")}">
     <span class="stage-k">${esc(ip.name)}　/　${esc(draft.title)}</span>
-    ${showText ? `<div class="cue-card">${esc(s.text)}</div>` : ""}
+    ${s.direction?.title ? `<div class="cue-card">${esc(s.direction.title)}</div>` : showText ? `<div class="cue-card">${esc(s.text)}</div>` : ""}
     ${directed ? '<div class="editor-directed" id="shot-parts"></div>' : ratio && showText ? `<div class="ratio-diagram ${activeShot === draft.shots.length - 1 ? "fixed-ratio" : ""}" aria-label="横竖画布比例示意"><div class="ratio-frame"><i></i></div><small>画布示意　${activeShot === draft.shots.length - 1 ? "9:16" : "16:9"}</small></div>` : ""}
     ${img ? `<img class="stage-host ${s.side}" src="${esc(img)}" alt="${esc(ip.name)}">` : ""}
-    ${showText ? `<span class="movement">${esc(s.action)}</span>` : ""}
+    ${s.sourceCues ? '<span class="movement" id="preview-caption"></span>' : showText ? `<span class="movement">${esc(s.action)}</span>` : ""}
   </div>`;
   if (directed) {
     const timeline=ShotMotion.timeline(draft.shots,activeShot,s);
     const draw=draft.template==="paper"?PaperStage.mount($("shot-parts"),timeline.plan,draft.aspect==="9:16"):ShotMotion.mount($("shot-parts"),timeline.plan);
-    drawShotParts=time=>draw((time-timeline.start)/Math.max(.001,timeline.end-timeline.start));
+    drawShotParts=time=>{
+      draw((time-timeline.start)/Math.max(.001,timeline.end-timeline.start));
+      const cap=$("preview-caption");
+      if (cap) {
+        const p=(time-s.start)/Math.max(.001,s.end-s.start);
+        cap.textContent=p<0 || p>=1 ? "" : (s.captions?.findLast(c=>c.at<=p)?.text ?? s.sourceCues.find(c=>time>=c.start && time<c.end)?.text ?? "");
+      }
+    };
     drawShotParts(clock);
   }
 }
@@ -904,11 +937,14 @@ function shotForm() {
   shotPreviewPlan=null; ++previewTicket; clearTimeout(previewTimer);
   $("shot-form").innerHTML = `<div class="form">
     <div class="field-head">
-      <span class="tag mono">镜头 ${String(activeShot + 1).padStart(2, "0")} · ${s.start.toFixed(1)} – ${s.end.toFixed(1)} s</span>
-      <span class="small" id="shot-meta-live">${esc(sideNames[s.side] || s.side)} · ${esc(motionNames[s.motion || "enter"] || "推入")}</span>
+      <span class="tag mono">${rawDraft(draft) ? "原话" : "镜头"} ${String(activeShot + 1).padStart(2, "0")} · ${s.start.toFixed(1)} – ${s.end.toFixed(1)} s</span>
+      <span class="small" id="shot-meta-live" ${rawDraft(draft)?"hidden":""}>${esc(sideNames[s.side] || s.side)} · ${esc(motionNames[s.motion || "enter"] || "推入")}</span>
     </div>
-    <label>本镜字幕<textarea id="shot-text" maxlength="500">${esc(s.text)}</textarea></label>
+    ${s.purpose ? `<div class="notice"><b>本镜要讲清什么</b><p>${esc(s.purpose)}</p><b>画面设计</b><p>${esc(s.visual)}</p></div>` : ""}
+    <label>${rawDraft(draft)?"本段原话":"本镜字幕"}<textarea id="shot-text" maxlength="${s.sourceCues?5000:500}">${esc(s.text)}</textarea></label>
+    <div class="form" ${rawDraft(draft)?"hidden":""}>
     <label>画面动作<input id="shot-action" maxlength="220" value="${esc(s.action)}"></label>
+    ${s.direction?`<label>画面构图<select id="shot-framing">${Object.entries({stage:"常规舞台",hero:"主物特写",cutaway:"展开结构",fork:"判断与分岔"}).map(([k,v])=>option(k,v,s.direction.framing||"stage")).join("")}</select></label>`:""}
     <details><summary>查看或编辑逐镜指令</summary>
       <p class="small" id="shot-direction-summary"></p>
       ${act("load-direction","载入本镜指令","textlink")}
@@ -917,6 +953,7 @@ function shotForm() {
     <div class="pair">
       <label>代码动效<select id="shot-motion">${Object.entries(motionNames).map(([k, n]) => option(k, n, s.motion || "enter")).join("")}</select></label>
       <label>主持人位置<select id="shot-side">${option("left", "画面左侧", s.side)}${option("right", "画面右侧", s.side)}${option("off", "暂时让出画面", s.side)}</select></label>
+    </div>
     </div>
   </div>`;
   directionSummary(s);
@@ -966,6 +1003,7 @@ function tick(now) {
 function filmStepper(st) {
   let s1 = "done", s2 = "pending", s3 = "pending";
   if (st === "sample_running") { s1 = "active"; }
+  else if (st === "needs_attention" || st === "awaiting_agent" || st === "look_review") { s1 = "waiting"; }
   else if (st === "sample_failed") { s1 = "failed"; }
   else if (st === "sample_ready") { s1 = "done"; s2 = "active"; }
   else if (st === "full_running") { s1 = "done"; s2 = "done"; s3 = "active"; }
@@ -973,16 +1011,81 @@ function filmStepper(st) {
   else if (st === "complete") { s1 = "done"; s2 = "done"; s3 = "done"; }
 
   const steps = [
-    [s1, "1", "生成视频小样", "开头 10 秒配音与动画"],
+    [s1, "1", st==="look_review"?"审看美术校样":"生成视频小样", st==="look_review"?"检查开场、难点和可见结果":"开头 10 秒配音与动画"],
     [s2, "2", "审看小样效果", "检查画面、声音和字幕"],
     [s3, "3", "输出完整成片", "确认后沿用原配置渲染"]
   ];
   return `<div class="stepper">${steps.map(([cls, num, name, sub]) =>
     `<div class="step-card ${cls}">
-      <span class="step-badge">${cls === "done" ? "✓" : cls === "failed" ? "!" : num}</span>
+      <span class="step-badge">${cls === "done" ? "✓" : cls === "failed" || cls === "waiting" ? "!" : num}</span>
       <div><b>${name}</b><small>${sub}</small></div>
     </div>`
   ).join("")}</div>`;
+}
+
+function filmDuration(value) {
+  const n = Math.max(0, Math.floor(value));
+  if (n < 60) return n + " 秒";
+  if (n < 3600) return Math.floor(n / 60) + " 分 " + n % 60 + " 秒";
+  return Math.floor(n / 3600) + " 小时 " + Math.floor(n % 3600 / 60) + " 分";
+}
+
+function filmClock(value) {
+  const d = new Date(value * 1000);
+  const options = {hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23"};
+  if (d.toDateString() !== new Date().toDateString()) Object.assign(options, {month:"2-digit", day:"2-digit"});
+  return d.toLocaleString("zh-CN", options);
+}
+
+function watchingFilm(f) {
+  return f.state.endsWith("_running") || ["needs_attention","awaiting_agent","look_review"].includes(f.state);
+}
+
+function activityPanel(f) {
+  const warn = f.state === "needs_attention" || f.state === "awaiting_agent" || f.state.endsWith("_failed");
+  return `<section class="film-activity${warn ? " attention" : ""}" aria-label="制作动态">
+    <div class="activity-head"><div><span class="activity-caption">制作动态</span>
+      <h3 id="activity-title" role="status"></h3></div><small id="activity-elapsed"></small></div>
+    <p id="activity-detail"></p><p id="activity-silence" class="activity-notice" role="status" hidden></p>
+    <div id="activity-frames" hidden><span id="frame-count"></span><progress aria-label="当前渲染阶段的帧数"></progress></div>
+    <div class="activity-foot"><details id="activity-history" ${watchingFilm(f) ? "open" : ""}><summary>制作记录</summary>
+      <ol id="activity-events" aria-label="最近反馈在前"></ol></details><small id="activity-last"></small></div>
+  </section>`;
+}
+
+function paintFilmActivity(f, offline = false) {
+  const p = f.progress;
+  if (!p || !$("activity-title")) return;
+  const setText = (id, value) => { const el = $(id); if (el.textContent !== value) el.textContent = value; };
+  setText("activity-title", p.title);
+  setText("activity-detail", p.detail);
+  $("activity-detail").hidden = !p.detail;
+  const live = f.state.endsWith("_running") || f.state === "awaiting_agent";
+  const end = live ? p.now : p.lastAt;
+  setText("activity-elapsed", (live ? "已用 " : "本次用时 ") + filmDuration(end - p.started));
+  const age = Math.max(0, p.now - p.lastAt);
+  setText("activity-last", "最近反馈 " + filmClock(p.lastAt) + (live && age >= 5 ? " · " + filmDuration(age) + "前" : ""));
+  const quiet = f.state.endsWith("_running") && age >= 45;
+  const message = offline ? "暂时连不上本机工作台，正在重连。这里保留了上一次的制作记录。"
+    : quiet ? "执行端暂时没有新反馈，工作台仍在等待。可以离开此页，稍后再看。" : "";
+  setText("activity-silence", message);
+  $("activity-silence").hidden = !message;
+  const badge = $("film-badge");
+  badge.className = "state " + (offline ? "ready" : filmTone(f.state));
+  setText("film-badge", offline ? "连接中断 · 显示上次状态" : statusLabel[f.state]);
+  const frames = p.frames;
+  $("activity-frames").hidden = !(frames && frames.total > 0);
+  if (frames?.total) {
+    const bar = $("activity-frames").querySelector("progress");
+    bar.max = frames.total;
+    bar.value = frames.done;
+    setText("frame-count", frames.done + " / " + frames.total + " 帧");
+  }
+  const list = $("activity-events"), key = JSON.stringify(p.events);
+  if (list.dataset.key !== key) {
+    list.innerHTML = p.events.slice().reverse().map(e => `<li><time>${esc(filmClock(e.at))}</time><span>${esc(e.label)}</span></li>`).join("");
+    list.dataset.key = key;
+  }
 }
 
 function reviewView() {
@@ -995,11 +1098,17 @@ function reviewView() {
 
   const content = url
     ? `<div class="theater"><video class="proof-video ${width < height ? "vertical" : "horizontal"}" src="${esc(url)}" controls playsinline preload="metadata" aria-label="${term}"></video></div>`
-    : `<div class="render-pending">${f.planIssue ? "" : '<span class="spinner-ring" aria-hidden="true"></span>'}<strong>${esc(f.phase)}</strong><span>${f.planPending ? (f.planner?.mode === "queue" ? "在指定客户端领取本期委托。分镜交回后，工作台会自动制作小样。" : "模型返回镜头安排后，工作台会自动制作小样。") : "项目已自动保存，可放心切换页面。"}</span></div>`;
+    : "";
 
   let primaryControls = "";
   let secondaryControls = "";
+  if (f.hasLookboard && (!f.reviewLook || f.state!=="sample_running" || f.lookAccepted)) {
+    const cls=f.state==="look_review"?"btn primary":"btn";
+    primaryControls+=`<a class="${cls}" href="/lookbook.html?film=${encodeURIComponent(f.id)}">审看美术校样</a>`;
+  }
   if (f.planPending) {
+    if (f.current && f.progress.canRetryAgent) primaryControls += act("retry-modal", "核对后重试", "btn primary", f.assignment, "refresh");
+    if (f.state === "awaiting_agent") primaryControls += act("task-handoff", "查看领取指令", "btn primary", f.assignment);
     secondaryControls += link("agents", "查看模型委托", "btn");
     if (f.assignment && !f.planComplete) secondaryControls += act("cancel-task","取消委托","textlink",f.assignment);
   }
@@ -1009,7 +1118,7 @@ function reviewView() {
   if (bad && !f.sampleUrl) {
     primaryControls += act("retry-film", "重新制作小样", "btn primary", "", "refresh");
   }
-  if (!f.current && f.draft) {
+  if (!f.current && f.draft && f.state!=="look_review") {
     primaryControls += act("latest-proof", "制作最新版本的小样", "btn primary", "", "film");
   }
   if (url) {
@@ -1018,67 +1127,66 @@ function reviewView() {
     if (full) primaryControls += dlBtn;
     else secondaryControls += dlBtn;
   }
-  if (f.draft && !working) secondaryControls += link("draft/" + f.draft, "调整镜头", "btn", "edit");
-  if (f.draft && !working) secondaryControls += act("aspect-variant", "更改输出画幅", "btn");
+  if (f.draft && !working && !f.planPending) secondaryControls += link("draft/" + f.draft, "调整镜头", "btn", "edit");
+  if (f.draft && !working && !f.planPending) secondaryControls += act("aspect-variant", "更改输出画幅", "btn");
 
   return title(f.title, meta, link("library", "返回项目列表", "btn sm", "back")) +
     filmStepper(f.state) +
     `<section class="film-review panel pad">
       <div class="section-head" style="margin-bottom:0">
         <h2>${term}</h2>
-        <span class="state ${filmTone(f.state)}">${esc(statusLabel[f.state])}</span>
+        <span id="film-badge" class="state ${filmTone(f.state)}">${esc(statusLabel[f.state])}</span>
       </div>
-      ${content}
-      <div class="review-bar">
-        <div class="review-info" role="status">
-          <strong>${esc(f.phase)}</strong>
-          <span>${f.sampleUrl ? `小样 ${f.sampleSeconds.toFixed(1)} 秒 · 全片 ${f.total.toFixed(1)} 秒` : "等待渲染输出"}</span>
-        </div>
+      ${f.state === "full_running" || f.state === "full_failed" ? activityPanel(f) + content : content + activityPanel(f)}
+      ${(primaryControls || secondaryControls || f.sampleUrl) ? `<div class="review-bar">
+        ${f.sampleUrl ? `<div class="review-info"><span>小样 ${f.sampleSeconds.toFixed(1)} 秒 · 全片 ${f.total.toFixed(1)} 秒</span></div>` : ""}
         <div class="actions">${primaryControls}${secondaryControls}</div>
-      </div>
-      ${bad ? `<p class="form-error">${esc(f.error)}</p>` : ""}
-      ${!f.current ? `<div class="notice warn">草稿内容已发生修改。生成全片前，请先制作并审看最新版本的小样。</div>` : ""}
+      </div>` : ""}
+      ${!f.current ? `<div class="notice warn">${f.state==="look_review"?"校样会显示刚修订的镜头。请审看后采用当前方向。":"草稿内容已发生修改。生成全片前，请先制作并审看最新版本的小样。"}</div>` : ""}
       <p class="form-error" id="page-error"></p>
     </section>`;
 }
 
 function watchFilm(key, turn) {
-  if (!film.state.endsWith("_running")) return;
+  if (!watchingFilm(film)) return;
   filmTimer = setTimeout(async () => {
     if (turn !== routeTurn) return;
     try {
-      const next = await api("/api/film/" + key);
+      const next = await api("/api/film/" + key, undefined, {signal: AbortSignal.timeout(8000)});
       if (turn !== routeTurn) return;
-      const changed = film.phase !== next.phase || film.state !== next.state;
+      const changed = ["state","current","assignment","planComplete","planPending","sampleUrl","fullUrl"].some(k => film[k] !== next[k]);
       film = next;
       if (changed) shell("film", reviewView());
-      if (!next.state.endsWith("_running")) await refresh();
-    } catch (err) { note(err.message); }
+      paintFilmActivity(film);
+      if (changed && !watchingFilm(next)) await refresh();
+    } catch {
+      if (turn === routeTurn) paintFilmActivity(film,true);
+    }
     if (turn === routeTurn) watchFilm(key, turn);
-  }, 1300);
+  }, film.state === "needs_attention" ? 3500 : 1000);
 }
 
 // ==========================================================================
 // 委托弹窗与路由渲染
 // ==========================================================================
 
-function assignDialog(key) {
-  modal("委托 Agent 排分镜",
+function assignDialog(key, makeFilm=false) {
+  modal(makeFilm ? "选择模型并制作小样" : "委托 Agent 编导全片",
     `<div class="stack">
-      <p class="small">Agent 将收到本期台词、时码、角色信息和模板，交回每一镜的动作与站位。</p>
+      <p class="small">模型先拆解整期素材，再按所选风格分批编导。每批通过校验后会保存。</p>
       <label class="field">执行端<select id="assign-target">${Object.keys(providers)
-        .map(k => option(k, providers[k].full, "google")).join("")}</select></label>
+        .map(k => option(k, providers[k].full, defaultPlanner())).join("")}</select></label>
       <label class="field" id="mode-row">委托方式<select id="assign-mode"><option value="direct">立即调用 CLI</option><option value="queue">在客户端通过 MCP 领取</option></select></label>
       <div id="assign-model-box" aria-live="polite"></div><div id="assign-model-help" class="small"></div>
       <div id="assign-info" class="notice"></div>
-      <div class="actions">${act("send-task", "", "btn primary", "draft/" + key)}${act("close", "取消", "btn")}</div>
+      <div class="actions">${act("send-task", "", "btn primary", (makeFilm?"proof/":"draft/") + key)}${act("close", "取消", "btn")}</div>
     </div>`);
   assignInfo();
 }
 
 function assignInfo() {
   const k = $("assign-target").value, b = dialog.querySelector('[data-act="send-task"]');
-  const googleText = (k === "google" || k === "codex") && b.dataset.value.startsWith("draft/");
+  const googleText = (k === "google" || k === "codex");
   $("mode-row").hidden = !googleText;
   const mode = k === "doubao" || apiPresets[k] ? "direct" : googleText ? $("assign-mode").value : "queue";
   loadModelField("assign", k, mode);
@@ -1107,6 +1215,7 @@ async function render() {
       if (turn !== routeTurn) return;
       film = result;
       shell("film", reviewView());
+      paintFilmActivity(film);
       watchFilm(key, turn);
     } catch (err) {
       if (turn === routeTurn) shell("library", title("项目未能打开", err.message, link("library", "返回项目列表", "btn")));
@@ -1115,10 +1224,12 @@ async function render() {
     try {
       const item = await api("/api/draft/" + encodeURIComponent(key));
       if (turn !== routeTurn) return;
-      draft = item; activeShot = 0; clock = 0;
+      draft = item;
+      activeShot = Math.max(0, Math.min(item.shots.length-1, Number.parseInt(route().split("/")[2],10) || 0));
+      clock = activeShot ? item.shots[activeShot].start : 0;
       shell("draft", editorView());
       shotForm(); paintStage(); paintTime();
-      if (draft.media) audio = new Audio("/media/" + draft.media.file);
+      if (draft.media) { audio = new Audio("/media/" + draft.media.file); if (clock) audio.currentTime=clock; }
     } catch (err) {
       if (turn === routeTurn) shell("library", title("草稿未能打开", err.message, link("library", "返回项目列表", "btn")));
     }
@@ -1206,7 +1317,7 @@ async function action(name, value, el) {
   if (name === "recreate-original") {
     const example=await api("/api/examples/" + (value==="return-receipt" ? "return-receipt" : "recording-headroom"));
     newBuild(example.ip,null,example.template);
-    Object.assign(build,example,{plannerTarget:"local",selectedPlanner:null});
+    Object.assign(build,example,{plannerTarget:"local",selectedPlanner:null,demo:true});
     closeModal();
     if(route()==="create")await render();else go("create");
     return;
@@ -1229,12 +1340,19 @@ async function action(name, value, el) {
     if (build.source !== "text" && !build.media) throw Error("请先上传录音或视频素材。");
     const t = build.title.trim() || build.text.trim().slice(0, 25) || build.media.name.slice(0, 60);
     const planner = readPlanner("build");
+    if (!planner && !build.demo) throw Error("请选择编导模型。未接入时，可从「Agent 与 API」连接现有客户端。");
+    if (planner && $("share-frames")?.checked) planner.shareFrames=true;
     const {plannerTarget, selectedPlanner, ...input} = build;
-    const job = await api("/api/film/start", { ...input, title: t, media: build.media?.id, planner, confirmed: Boolean(planner) });
+    const job = await api("/api/film/start", { ...input, reviewLook:Boolean(planner && build.reviewLook), title: t, media: build.media?.id, planner, localTemplate:!planner && !!build.demo, confirmed: Boolean(planner) });
     currentIp = build.ip; build = null; await refresh(); go("film/" + job.id); return;
   }
   if (name === "proof-draft" || name === "latest-proof") {
     const d = name === "proof-draft" ? draft : await api("/api/draft/" + film.draft);
+    if (rawDraft(d)) {
+      const pending=state.jobs.find(j=>j.key===d.id && j.rev===d.rev && j.filmId && j.canCancel);
+      if (pending) { go("film/"+pending.filmId); return; }
+      assignDialog(d.id,true); return;
+    }
     const j = await api("/api/film/start", { draft: d.id, rev: d.rev, request: crypto.randomUUID() });
     await refresh(); go("film/" + j.id); return;
   }
@@ -1285,9 +1403,17 @@ async function action(name, value, el) {
     return;
   }
   if (name==="cancel-task") {
-    await api("/api/task/cancel",{id:value}); await refreshTasks(); note("这条任务已取消"); return;
+    await api("/api/task/cancel",{id:value});
+    if (route().startsWith("film/")) { await refresh(); await render(); }
+    else await refreshTasks();
+    note("这条任务已取消"); return;
   }
-  if (name==="task-handoff") { handoff(state.jobs.find(j=>j.id===value)); return; }
+  if (name==="task-handoff") {
+    if (route().startsWith("film/")) await refresh();
+    const job = state.jobs.find(j=>j.id===value);
+    if (job) handoff(job);
+    return;
+  }
   if (name==="copy-task") { await navigator.clipboard.writeText($("task-instruction").value); note("已复制领取指令"); return; }
   if (name === "filter-library") { libraryFilter = value; await render(); return; }
   if (name === "provider") { providerDialog(value); return; }
@@ -1320,7 +1446,9 @@ async function action(name, value, el) {
   }
   if (name === "refresh") { await refresh(); if (route() === "ip") ipEdit = null; await render(); note("状态已刷新"); return; }
   if (name === "retry-modal") {
+    if (route().startsWith("film/")) await refresh();
     const job = state.jobs.find(j => j.id === value);
+    if (!job || job.status !== "待核对") { await render(); note("委托状态已更新"); return; }
     modal("重新提交这一单", `<div class="stack"><p class="small">${esc(job.note)}</p><p class="small">确认已核对上一次请求后，按原版本将本期文字再次发送给 ${esc(providers[job.target].full)}，使用对应账户额度。</p><div class="actions">${act("retry-job", "已核对，重新发送", "btn primary", value)}${act("close", "取消", "btn")}</div></div>`);
     return;
   }
@@ -1364,11 +1492,16 @@ async function action(name, value, el) {
   if (name === "assign") { stop(); playLabel(); assignDialog(draft.id); return; }
   if (name === "send-task") {
     const [kind, id] = value.split("/"), target = $("assign-target").value;
-    const mode = target === "doubao" || apiPresets[target] ? "direct" : (target === "google" || target === "codex") && kind === "draft" ? $("assign-mode").value : "queue";
+    const mode = target === "doubao" || apiPresets[target] ? "direct" : (target === "google" || target === "codex") ? $("assign-mode").value : "queue";
     if (target !== "other" && !(["google", "codex"].includes(target) && mode === "direct") && !state.agents[target]?.configured) {
       providerDialog(target); note("先完成这个执行端的接入，再回来委托"); return;
     }
     const planner = readPlanner("assign");
+    if (kind==="proof") {
+      const d=await api("/api/draft/"+id);
+      const j=await api("/api/film/start",{draft:id,rev:d.rev,planner,confirmed:true,request:crypto.randomUUID()});
+      await refresh();go("film/"+j.id);return;
+    }
     const result = await api("/api/queue", { kind, id, target, mode, model:planner.model, confirmed: mode === "direct" });
     await refresh(); go("agents/tasks"); note("任务状态 · " + result.status); return;
   }
@@ -1409,7 +1542,17 @@ document.addEventListener("change", async e => {
     captureBuild();
     build.plannerTarget = el.value;
     modelPreference("agent",el.value);
-    await loadModelField("build",el.value,state.agents[el.value]?.planMode || "local");
+    await render();
+    return;
+  }
+  if (el.id==="review-look") { captureBuild();updateBuildSummary();return; }
+  if (el.id==="shot-framing") {
+    try {
+      const plan=directionInput() || currentShotPreview().direction;
+      $("shot-direction").value=JSON.stringify({...plan,framing:el.value},null,2);
+      shotDirty=true;
+      previewEditedDirection();
+    } catch (err) { showError(err); }
     return;
   }
   if (el.id==="character-target") { await setCharacterModel(); return; }
@@ -1507,7 +1650,7 @@ document.addEventListener("toggle",e=>{
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 5) {
+    if ((state.apiVersion || 0) < 8) {
       const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
       if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
         location.replace(upgraded + location.search + location.hash);
@@ -1515,7 +1658,7 @@ async function boot() {
       }
       throw Error("请双击项目里的「打开工作台.cmd」载入新版。");
     }
-    await Promise.all(["/model-picker.js","/shot-motion.js","/paper-stage.js","/task-panel.js"].map(src => new Promise((resolve, reject) => {
+    await Promise.all(["/model-picker.js","/shot-motion.js","/paper-set.js","/paper-stage.js","/task-panel.js"].map(src => new Promise((resolve, reject) => {
       const script = document.createElement("script");
       script.src = src;
       script.onload = resolve;

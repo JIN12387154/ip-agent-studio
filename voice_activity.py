@@ -38,6 +38,10 @@ def measure(wav, shots, fps):
 
 def time_phrases(shot, voice):
     """Keep the transcript intact, snapping nearby clause starts to pauses in this take."""
+    if shot.get("sourceCues"):
+        import director
+        shot["captions"]=director.captions(shot)
+        return
     text = shot["text"]
     breaks = [0]
     for match in re.finditer(r"[^，。！？、；：,;!?\n]+[，。！？、；：,;!?\n]*|[，。！？、；：,;!?\n]+", text):

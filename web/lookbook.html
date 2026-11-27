@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="author" content="地球带货日记">
+<title>审美校样 · 地球工具箱</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/shot-motion.css"><link rel="stylesheet" href="/lookbook.css"></head>
+<body><main>
+  <header><a id="back" href="/#library">← 返回审片</a><span>地球工具箱 / 美术审片</span></header>
+  <h1 id="title">审美校样</h1><p class="deck" id="theme"></p><p id="error" role="alert"></p>
+  <nav id="frames" aria-label="选择审美校样"></nav>
+  <section id="review" hidden><div class="proof"><div id="screen"><small id="credit"></small><strong id="headline"></strong><div id="stage"></div><img id="host" alt="主持人"><span id="subtitle"></span></div></div>
+    <aside><small id="counter"></small><h2 id="focus"></h2>
+      <dl><dt>动作起点</dt><dd id="before"></dd><dt>应当看见的结果</dt><dd id="after"></dd></dl>
+      <div class="play"><button id="play">播放本镜动作</button><label><input id="blind" type="checkbox">遮住标题和字幕</label></div>
+      <label for="scrub" class="scrub-label">检查动作 <output id="clock"></output></label><input type="range" id="scrub" min="0" max="1000" value="0">
+      <a id="edit">调整这一镜 →</a>
+    </aside>
+  </section>
+  <details id="bible" hidden><summary>本期美术设定与验收</summary><dl><dt>主视觉</dt><dd id="motif"></dd><dt>材质与光色</dt><dd id="light"></dd><dt>主持人调度</dt><dd id="blocking"></dd></dl><p>先看首帧，再遮住文字播放动作。检查谁发出、什么变化、最后停在哪里；缩到手机尺寸再看一次。</p></details>
+  <footer><span id="status"></span><button class="accept" id="accept" hidden>采用这版方向，制作有声小样</button></footer>
+</main><script src="/shot-motion.js"></script><script src="/paper-set.js"></script><script src="/paper-stage.js"></script><script src="/lookbook.js"></script></body></html>

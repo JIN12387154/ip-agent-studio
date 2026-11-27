@@ -62,8 +62,14 @@ def serve(target):
         return claim_assignment(task_id)
 
     @server.tool()
+    def deliver_outline(task_id:str, theme:str, scenes:list[dict], model_used:str="", art:dict|None=None) -> dict:
+        """Submit the whole-film theme, contiguous scene ranges with purpose/visual, and art (motif, light, host, frames) from artGuide. Claim again for directions."""
+        record_call()
+        return s.deliver_outline(task_id,target,{"theme":theme,"scenes":scenes,"art":art},model_used)
+
+    @server.tool()
     def deliver_storyboard(task_id:str, shots:list[dict], model_used:str="") -> dict:
-        """Return all shots in order with index, action, side, motion and executable direction. Get layouts, prop kinds, timed actions and an example from the assignment's directionGuide."""
+        """Return this assignment's requested batch with global index, action, side, motion and executable direction. Claim again for the next batch."""
         record_call()
         return s.deliver_shots(task_id,target,shots,model_used)
 

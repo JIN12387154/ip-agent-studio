@@ -60,6 +60,25 @@ const PaperStage = (() => {
       <path d="m44-48-1 19 16-2" fill="#c6aa7c"/><path d="m-48-25 71-4m-70 14 48-3m-47 13 62-3" stroke="#879380" stroke-width="3"/>
       <path d="M-51 21l21-1m5 0 12-1" stroke="${red}" stroke-width="4"/><circle cx="36" cy="17" r="8" fill="${mint}"/></g>`;
   }
+  function terminal() {
+    return `<path d="m-63-48 127 0 8 9-4 79-10 8-120-4z" fill="#9b805c"/><rect x="-66" y="-53" width="128" height="86" rx="9" fill="url(#pm-enamel)"/>
+      <rect x="-55" y="-40" width="106" height="58" rx="4" fill="#263e3c"/><path d="m-43-24 12 8-12 8m21 5h20m-1-20h36m-30 7h21" stroke="#eac989" fill="none" stroke-width="3"/>
+      <path d="m-19 34 39-1 6 10-57 1z" fill="#d3b387"/>${studs([-55,51],25)}`;
+  }
+  function folder() {
+    return `<path d="m-64-33 42-5 12 11 68-3 4 65-117 6z" fill="#c69c61"/>
+      <path d="m-50-19 96-8 4 51-97 8z" fill="#fff0cf"/><path d="m-45-9 48-3m-47 10 35-2" stroke="#9e977a"/>
+      <path class="part-flap" d="m-68-6 133-7-8 54-113 8z" fill="url(#pm-brass)"/><path d="m-45 18 46-3-1 12-44 4z" fill="#fbebc8"/>`;
+  }
+  function phone() {
+    return `<path d="m-25-54 50 1 7 6-2 97-8 7-48-2z" fill="#947859"/><rect x="-29" y="-56" width="54" height="106" rx="10" fill="url(#pm-enamel)"/>
+      <rect x="-22" y="-43" width="40" height="72" rx="3" fill="#274541"/><path d="m-17 6 8-10 7 3 13-17m-24 35h21" fill="none" stroke="#efd08f" stroke-width="3"/><circle cx="-2" cy="40" r="4" fill="#f1d5a1"/>`;
+  }
+  function beacon() {
+    return `<path d="m-47 29 86-3 8 10-4 11-86 3-7-9z" fill="url(#pm-brass)"/><path d="M-32 28V-5a31 31 0 0 1 62 0v30z" fill="#d7805c"/>
+      <path d="M-21 16v-19q0-19 15-22" fill="none" stroke="#ffe0ac" stroke-width="5"/><path d="M0-52v-10m-42 25-10-5m96 5 10-6" stroke="#e2b473" stroke-width="4"/>
+      <path d="m-46 35 87-4m-77 11 66-3" stroke="#916e4d"/>`;
+  }
   function slots(n,portrait,layout) {
     if(layout==="compare" && n===2) return [[278,219,1.39],[573,219,1.39]];
     if(layout==="compare" && n===3 && !portrait) return [[220,220,1.1],[427,220,1.1],[634,220,1.1]];
@@ -71,10 +90,11 @@ const PaperStage = (() => {
     return Array.from({length:n},(_,i)=>[199+(i%3)*216+(i<3?23:0),i<3?146:280,i<3?.80:.91]);
   }
   function mount(root,plan,portrait=false) {
-    const locations=slots(plan.objects.length,portrait,plan.layout);
+    const set=typeof PaperSet!=="undefined" ? PaperSet.get(plan.framing,plan.objects.length) : null;
+    const locations=set?.locations || slots(plan.objects.length,portrait,plan.layout);
     const audioRig=plan.objects.some(o=>o.kind==="microphone")||plan.objects.some(o=>o.label==="电平表");
     const segments=Array.from({length:16},(_,i)=>`<rect x="${i*7}" y="0" width="4.8" height="4.6" rx=".7" fill="#59685b"/>`).join("");
-    const kinds={dial,slider,microphone,envelope,stamp,reel};
+    const kinds={dial,slider,microphone,envelope,stamp,reel,terminal,folder,phone,beacon};
     root.innerHTML=`<svg class="paper-machine" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 455" role="img" aria-label="本镜纸艺装置">
       <defs><pattern id="pm-hatch" width="8" height="7" patternUnits="userSpaceOnUse"><path d="m0 6 3-2m3-4 2-1" stroke="#775d40" stroke-width=".65" opacity=".24"/></pattern>
       <pattern id="pm-lines" width="12" height="8" patternUnits="userSpaceOnUse"><path d="M0 3h8" stroke="#6d573d" stroke-width=".8" opacity=".28"/></pattern>
@@ -83,7 +103,7 @@ const PaperStage = (() => {
       <linearGradient id="pm-brass"><stop stop-color="#cb955e"/><stop offset=".32" stop-color="#fae2a7"/><stop offset=".6" stop-color="#e7b77a"/><stop offset="1" stop-color="#aa764f"/></linearGradient>
       <radialGradient id="pm-shadow"><stop stop-color="#081b1ee0"/><stop offset=".72" stop-color="#0b21267f"/><stop offset="1" stop-color="#0b212600"/></radialGradient></defs>
       <g stroke="${ink}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-      <ellipse cx="428" cy="374" rx="376" ry="45" fill="url(#pm-shadow)" stroke="none"/>
+      ${set ? set.back : `<ellipse cx="428" cy="374" rx="376" ry="45" fill="url(#pm-shadow)" stroke="none"/>
       <path d="m94 325 36 8-5 39-26 2zM662 335l41-7-4 43-30 4z" fill="#7d7258"/>
       <path d="m84 290 75-108 512-16 87 113-10 53-594 31-68-30z" fill="#927652"/>
       <path d="m84 290 75-108 512-16 88 113-592 35z" fill="#d3b789"/><path d="m98 282 66-91 498-14 74 97-569 31z" fill="#ecdbb4"/>
@@ -94,7 +114,7 @@ const PaperStage = (() => {
       <g class="pm-traveler"><path d="m206 319 16-1 5 5-5 5-16 1z" fill="${red}"/></g>
       <g transform="translate(125 316)"><g class="pm-gear">${toothed(0,0,16,12)}<circle r="9" fill="#d7bb8c"/><path d="M-8 0H8M0-8V8" stroke-width="1.6"/></g></g>
       ${bolt(151,341)}${bolt(731,304)}<path d="m242 350 230-13m-205 15 73-4m39-2 88-5" stroke="#cdb58b" stroke-width="1"/>
-      ${audioRig?`<g transform="translate(510 315) rotate(-3)"><rect x="-5" y="-4" rx="3" width="120" height="13" fill="#394b44"/><g class="pm-signal" stroke="none">${segments}</g></g>`:""}<g class="pm-objects"></g>
+      ${audioRig?`<g transform="translate(510 315) rotate(-3)"><rect x="-5" y="-4" rx="3" width="120" height="13" fill="#394b44"/><g class="pm-signal" stroke="none">${segments}</g></g>`:""}`}<g class="pm-objects"></g>
       </g></svg>`;
     const group=root.querySelector(".pm-objects"), gear=root.querySelector(".pm-gear"), traveler=root.querySelector(".pm-traveler"), signal=[...root.querySelectorAll(".pm-signal rect")];
     const parts=plan.objects.map((o,i)=>{
@@ -119,13 +139,22 @@ const PaperStage = (() => {
         imprint:part(".pm-imprint"),clip:part(".part-clip"),needle:part(".part-needle"),fader:part(".part-slider"),mic:part(".part-pivot"),wheel:part(".part-wheel"),flap:part(".part-flap"),plunger:part(".part-plunger"),mark:part(".part-mark")};
     });
     const events=parts.map((_,i)=>plan.beats.filter(b=>b.target===i));
+    const lever=root.querySelector("[data-set-lever]");
+    const layer=document.createElementNS(ns,"g");group.append(layer);
+    const drawLinks=ShotMotion.transfers(layer,plan.links,locations.map(([x,y,scale])=>[x,y-53*scale]));
     return (t,level=0)=>{
       t=Math.max(0,Math.min(1,t));
+      drawLinks(t);
       let energy=0,focus=-1;
       for(const b of plan.beats){if(b.at<=t&&b.op==="focus")focus=b.target;if(t>=b.at)energy+=Math.min(1,(t-b.at)/(b.until-b.at));}
-      gear.setAttribute("transform","rotate("+energy*43+")");
+      gear?.setAttribute("transform","rotate("+energy*43+")");
       const carriage=energy/Math.max(1,plan.beats.length);
-      traveler.setAttribute("transform",`translate(${420*carriage} ${-23*carriage})`);
+      traveler?.setAttribute("transform",`translate(${420*carriage} ${-23*carriage})`);
+      if(lever && set.pivot) {
+        const last=(plan.links||[]).findLast(b=>t>=b.at);
+        const angle=set.pivot[0]===380 ? (last?.to===2 ? 52 : -12) : -110+220*carriage;
+        lever.setAttribute("transform",`rotate(${angle} ${set.pivot.join(" ")})`);
+      }
       signal.forEach((bar,j)=>bar.setAttribute("fill",j<Math.round(level*signal.length)?(j>12?"#ed9667":j>8?"#ebc079":"#a1cfaa"):"#59685b"));
       parts.forEach((p,i)=>{
         const s=ShotMotion.stateAt(events[i],t,plan.objects[i].initial), lift=(1-s.scale)*34;

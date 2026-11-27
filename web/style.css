@@ -2463,41 +2463,43 @@ details[open] > summary::before {
   aspect-ratio: 16 / 9;
 }
 
-.render-pending {
-  background: linear-gradient(160deg, #edf3e5 0%, #e1ead7 100%);
-  border: 1px solid #c9d8be;
-  border-radius: 14px;
-  min-height: 220px;
-  display: grid;
-  align-content: center;
-  justify-items: center;
-  gap: 10px;
-  padding: 28px;
-  text-align: center;
+.step-card.waiting { border-color: #dfcba7; background: #fbf6eb; }
+.step-card.waiting .step-badge { background: var(--warn-bg); color: var(--warn-ink); }
+.film-activity {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--pine);
+  border-radius: var(--r-md);
+  padding: clamp(14px, 2vw, 22px);
+  background: var(--panel-alt);
+  min-width: 0;
 }
-
-.spinner-ring {
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  border: 3px solid rgba(30, 75, 58, 0.16);
-  border-top-color: var(--pine);
-  animation: spin 1s linear infinite;
+.film-activity.attention { background: #fbf8ef; border-color: #e4dbc6; border-left-color: var(--warn-dot); }
+.stage.source-stage { background: #15201c; }
+.source-stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.source-legend { position: absolute; top: 8px; left: 8px; color: #fff; background: #152822d9; border-radius: 4px; padding: 2px 7px; font-size: 11px; }
+.activity-head, .activity-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 18px;
 }
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
+.activity-caption { font-size: 12px; font-weight: 650; color: var(--quiet); }
+.activity-head h3 { font-size: clamp(17px, 2vw, 22px); margin: 4px 0 0; line-height: 1.45; }
+.activity-head small, .activity-foot small, #frame-count, #activity-events time {
+  color: var(--quiet); font-size: 12px; font-variant-numeric: tabular-nums;
 }
-
-.render-pending strong {
-  font-size: 18px;
-  color: var(--ink);
-}
-
-.render-pending span {
-  font-size: 13px;
-  color: var(--quiet);
-}
+.film-activity p { margin: 8px 0 0; color: var(--quiet); font-size: 14px; }
+.film-activity .activity-notice { color: var(--warn-ink); }
+.activity-foot { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 10px; }
+.activity-foot details { flex: 1 1 220px; min-width: 0; }
+.activity-foot summary { cursor: pointer; font-size: 13px; font-weight: 650; width: fit-content; }
+#activity-events { padding: 0; list-style: none; margin: 8px 0 0; max-height: 7rem; overflow: auto; }
+#activity-events li { display: flex; gap: 10px; padding: 3px 0; font-size: 13px; color: var(--quiet); }
+#activity-events time { white-space: nowrap; flex: none; }
+#activity-events li:first-child span { color: var(--ink); }
+#activity-frames { margin-top: 12px; }
+#activity-frames progress { display: block; width: min(100%, 420px); height: 8px; accent-color: var(--pine); margin-top: 3px; }
 
 .review-bar {
   display: flex;

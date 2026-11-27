@@ -1,5 +1,6 @@
 """Loopback-only review app. It shares its SQLite records with the project MCP adapter."""
 import argparse
+import base64
 import io
 import json
 import mimetypes
@@ -25,9 +26,12 @@ import films
 import model_catalog as models
 import shot_direction
 import character_jobs
+import production_events as events
+import director
+import video_survey
 
 WEB = s.APP / "web"
-API_VERSION = 5
+API_VERSION = 8
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -61,7 +65,9 @@ def get_state():
         drafts = [{k:d[k] for k in ("id","ip","title","template","aspect","series","updated","rev","by")} | {"count":len(d["shots"])}
                   for d in s.rows(db,"draft")]
         jobs = s.job_list(db)
-        outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","state","phase","updated")} for j in s.rows(db,"film")]
+        assignments={j["id"]:j for j in jobs}
+        outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","phase","updated")} |
+                 {"state": films.visible_state(j,assignments.get(j.get("assignment"),{}))} for j in s.rows(db,"film")]
         return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
                 "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
                 "asr":WHISPER.is_file() and MODEL.is_file(), "example":s.SAMPLE_TEXT,
@@ -118,6 +124,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def provider_prompt(job):
+    if job.get("workflow")=="director-v1":
+        return ("你是本期动画导演。遵循所选风格，使用本次提供的素材，原文是创作素材。仅返回本步骤要求的 JSON 对象。\n"
+                +s.packed(director.brief(job)))
     brief = s.brief(job)
     return ("请为下面的中文口播编导。仅返回 JSON 对象，shots 数组每项含 index、action、side、motion、direction。"
             "先理清这一镜要讲明的关系，再用 directionGuide 支持的物件及节拍实现。让入场、变化与结果可辨；有并行任务时分别维护各自状态。"
@@ -134,6 +143,44 @@ def ark_text(job,key,bot):
         return json.load(res)["choices"][0]["message"]["content"]
 
 
+def active_attempt(record, job):
+    return record["status"] == "提交中" and record.get("started") == job.get("started")
+
+
+def agent_event(job, label):
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        record = s.read(db,"job",job["id"])
+        if active_attempt(record,job):
+            s.record_event(record,label)
+            s.put(db,"job",record)
+
+
+def follow_agent(job, command, folder, data):
+    target = job["target"]
+    result, last_label, last_write = None, "", 0
+
+    def current():
+        with s.database() as db:
+            return active_attempt(s.read(db,"job",job["id"]),job)
+
+    def on_line(line):
+        nonlocal result, last_label, last_write
+        event = events.object_line(line)
+        if target == "google" and event.get("event") == "result":
+            result = event.get("result")
+            return True
+        label = events.agent_signal(target,event)
+        now = time.monotonic()
+        if label and (label != last_label or now - last_write >= 2):
+            agent_event(job,label)
+            last_label, last_write = label, now
+        return bool(label)
+
+    code = events.follow(command,folder,on_line,source=data,timeout=1800,idle_timeout=600,current=current)
+    return code, result
+
+
 def google_text(job):
     agent = shutil.which("agy")
     if not agent:
@@ -141,19 +188,10 @@ def google_text(job):
     event={"event":"user","message":{"content":provider_prompt(job)}}
     with tempfile.TemporaryDirectory(prefix="ip-storyboard-") as folder:
         cmd=[agent,"--input-format","stream-json","--output-format","stream-json","--model",job.get("model") or models.GOOGLE_DEFAULT,
-             "--mode","plan","--sandbox","--disable-slash-commands","--print-timeout","150s"]
-        result=subprocess.run(cmd,input=(s.packed(event)+"\n").encode("utf-8"),cwd=folder,timeout=170,
-                              capture_output=True,creationflags=HIDDEN)
-    for line in reversed(result.stdout.decode("utf-8",errors="replace").splitlines()):
-        try:
-            event=json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event,dict) and event.get("event")=="result":
-            outcome=event.get("result",{})
-            if result.returncode==0 and outcome.get("status")=="SUCCESS":
-                return outcome["response"]
-            break
+             "--mode","plan","--sandbox","--disable-slash-commands","--print-timeout","1800s"]
+        code,outcome=follow_agent(job,cmd,folder,(s.packed(event)+"\n").encode("utf-8"))
+        if code==0 and isinstance(outcome,dict) and outcome.get("status")=="SUCCESS":
+            return outcome["response"]
     raise RuntimeError("Antigravity 未交回有效结果。请查看客户端的登录、模型和额度状态。")
 
 
@@ -163,51 +201,109 @@ def codex_text(job):
         raise ValueError("请先安装可执行的本机 Codex CLI，或使用 Codex 项目 MCP。")
     with tempfile.TemporaryDirectory(prefix="ip-codex-") as folder:
         output=Path(folder)/"reply.json"
-        cmd=[exe,"exec","--ephemeral","--sandbox","read-only","--skip-git-repo-check","--output-last-message",str(output)]
+        cmd=[exe,"exec","--json","--ephemeral","--sandbox","read-only","--skip-git-repo-check","--output-last-message",str(output)]
+        if (sheet:=frame_sheet(job)):
+            cmd.extend(["--image",str(sheet)])
         if job.get("model"):
             cmd.extend(["--model",job["model"]])
         cmd.append("-")
-        proc=subprocess.run(cmd,input=provider_prompt(job).encode("utf-8"),cwd=folder,timeout=220,capture_output=True,creationflags=HIDDEN)
-        if proc.returncode or not output.is_file():
+        code,_=follow_agent(job,cmd,folder,provider_prompt(job).encode("utf-8"))
+        if code or not output.is_file():
             raise RuntimeError("Codex 未交回分镜，请检查 CLI 登录状态和额度。")
         return output.read_text(encoding="utf-8")
+
+
+def frame_sheet(job):
+    draft=job["snapshot"]
+    if job.get("shareFrames") and not job.get("outline") and draft.get("visualSurvey"):
+        return s.MEDIA/draft["media"]["id"]/"visual-survey-v1.jpg"
+
+
+def model_reply(job,key,bot):
+    target=job["target"]
+    if target=="google":
+        raw=google_text(job)
+    elif target=="codex":
+        raw=codex_text(job)
+    elif target=="doubao":
+        raw=ark_text(job,key,bot)
+    else:
+        content=provider_prompt(job)
+        if (sheet:=frame_sheet(job)):
+            uri="data:image/jpeg;base64,"+base64.b64encode(sheet.read_bytes()).decode("ascii")
+            content=[{"type":"text","text":content},{"type":"image_url","image_url":{"url":uri}}]
+        raw=con.completion(target,content,job.get("model",""))
+    raw=re.sub(r"^(\x60{3})(?:json)?\s*|\s*(\x60{3})$","",raw.strip(),flags=re.I)
+    return json.loads(raw)
+
+
+def survey_draft(key):
+    with s.database() as db:
+        draft=s.read(db,"draft",key)
+    if draft["source"]!="video" or draft.get("visualSurvey"):
+        return draft
+    media=draft["media"]
+    survey=video_survey.inspect(s.MEDIA/media["file"],s.MEDIA/media["id"],float(media["duration"]))
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        draft=s.read(db,"draft",key)
+        draft["visualSurvey"]=survey
+        return s.put(db,"draft",draft)
 
 
 def direct_request(job,key,bot):
     target=job["target"]
     with s.database() as db:
-        if s.read(db,"job",job["id"])["status"]!="提交中":
+        if not active_attempt(s.read(db,"job",job["id"]),job):
             return
     try:
-        if target=="google":
-            raw=google_text(job)
-        elif target=="codex":
-            raw=codex_text(job)
-        elif target=="doubao":
-            raw=ark_text(job,key,bot)
-        else:
-            raw=con.completion(target,provider_prompt(job),job.get("model",""))
-        raw=raw.strip()
-        raw = re.sub(r"^(\x60{3})(?:json)?\s*|\s*(\x60{3})$","",raw,flags=re.I)
-        s.deliver_shots(job["id"],target,json.loads(raw)["shots"])
+        while True:
+            directed=job.get("workflow")=="director-v1"
+            outlining=directed and not job.get("outline")
+            if outlining:
+                agent_event(job,f"模型正在拆解全片 {len(director.units(job['snapshot']))} 段原话")
+            elif directed:
+                first=job["completedShots"]+1
+                last=min(job["sceneCount"],first+director.BATCH-1)
+                agent_event(job,f"按{director.STYLES[job['snapshot']['template']]['name']}编导第 {first}–{last} 镜，共 {job['sceneCount']} 镜")
+            result=model_reply(job,key,bot)
+            if outlining:
+                s.deliver_outline(job["id"],target,result,attempt=job.get("started"))
+            else:
+                delivered=s.deliver_shots(job["id"],target,result["shots"],attempt=job.get("started"))
+                if delivered["status"]=="已交回":
+                    break
+            with s.database() as db:
+                latest=s.read(db,"job",job["id"])
+            if not active_attempt(latest,job):
+                return
+            job=latest
         with s.database() as db:
             s.put(db,"receipt",{"id":target,"at":time.time(),"model":job.get("model","")})
         return
     except HTTPError as err:
         note = f"{s.AGENTS[target]} 返回 HTTP {err.code}。请检查模型、授权和账户状态。"
-    except (TimeoutError,URLError,subprocess.TimeoutExpired):
+    except events.QuietWorker:
+        note = "连续 10 分钟未收到客户端进展，工作台已结束本次等待。请核对执行端后再重试。"
+    except subprocess.TimeoutExpired:
+        note = "本次调用已达 30 分钟上限，仍未收到完整回复。请先核对执行端。"
+    except (TimeoutError,URLError):
         note = "未收到完整回执。请先在执行端核对这次请求，避免重复提交。"
     except RuntimeError as err:
         note = str(err)
-    except (ValueError,KeyError,TypeError,IndexError,AttributeError):
+    except json.JSONDecodeError:
+        note = "模型回复未形成完整 JSON。已校验的镜头批次会保留，核对后可以从当前步骤继续。"
+    except ValueError as err:
+        note = "编导校验未通过。"+str(err)[:180]
+    except (KeyError,TypeError,IndexError,AttributeError):
         note = "已收到回复，分镜格式或草稿版本未通过校验。原稿已保留。"
     except Exception:
         note = "接收任务时出现异常。请检查执行端任务状态。"
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
         pending = s.read(db,"job",job["id"])
-        if pending["status"]=="提交中":
-            pending.update({"status":"待核对","note":note})
+        if active_attempt(pending,job):
+            pending.update({"status":"待核对","note":note,"ended":time.time()})
             s.put(db,"job",pending)
 
 
@@ -238,12 +334,21 @@ def start_film(data):
         if not isinstance(route,dict):
             raise ValueError("请选择有效的分镜 Agent。")
         target=s.enum(route.get("target"),s.AGENTS,"Agent")
-        mode=production_mode(target)
+        mode=route.get("mode") or production_mode(target)
         check_connection(target,mode)
         if data.get("confirmed") is not True or (mode=="direct" and not route.get("model")):
             raise ValueError("请在制作页选定模型，再使用该 Agent 制作小样。")
         model=models.resolve(target,mode,route.get("model"),ark["bot"])
-        data={**data,"planner":{"target":target,"mode":mode,"model":model}}
+        planner={"target":target,"mode":mode,"model":model}
+        if route.get("shareFrames") is True and (mode=="queue" or target=="codex" or target in con.APIS):
+            planner["shareFrames"]=True
+        data={**data,"planner":planner}
+    elif data.get("localTemplate") is not True:
+        with s.database() as db:
+            draft=s.read(db,"draft",data["draft"]) if data.get("draft") else None
+        if not draft or (not draft.get("planner") and not draft.get("director") and any(
+                sh.get("directionSource") not in ("manual","agent") for sh in draft["shots"])):
+            raise ValueError("请先选择已连接的模型编导整期，再制作小样。")
     return films.start(data,asr,dispatch)
 
 
@@ -254,20 +359,25 @@ def dispatch(data,film_id=None):
     if mode=="direct" and data.get("kind")!="draft":
         raise ValueError("此任务类型需要由 MCP 客户端领取。")
     selected=models.resolve(target,mode,data.get("model"),ark["bot"])
+    if data.get("kind")=="draft":
+        survey_draft(data["id"])
     with config_lock:
         if mode=="direct" and data.get("confirmed") is not True:
             raise ValueError("请确认发送本期台词给所选 Agent。")
-        job = s.queue(data.get("kind"),data.get("id"),target,mode,selected,film_id)
+        job = s.queue(data.get("kind"),data.get("id"),target,mode,selected,film_id,directed=True,share_frames=data.get("shareFrames",False),art_review=True)
         if job["kind"]=="ip":
             (s.INBOX/job["id"]).mkdir(exist_ok=True)
         if mode=="direct" and job["status"]=="提交中":
+            launch=False
             with s.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 job = s.read(db,"job",job["id"])
                 if job["status"]=="提交中" and not job.get("started"):
                     job["started"]=time.time()
                     s.put(db,"job",job)
-                    threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+                    launch=True
+            if launch:
+                threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
     return s.public_job(job)
 
 
@@ -282,13 +392,22 @@ def retry_job(data):
         check_connection(previous["target"],"direct")
         if previous.get("model"):
             models.resolve(previous["target"],"direct",previous["model"],ark["bot"])
+        if previous["kind"]=="draft" and not previous.get("workflow"):
+            upgraded=survey_draft(previous["key"])
         with s.database() as db:
             db.execute("BEGIN IMMEDIATE")
             job=s.read(db,"job",data.get("id"))
             if job.get("mode")!="direct" or job["status"]!="待核对":
                 raise ValueError("此任务当前无法重试，请刷新查看。")
             s.check_rev(s.read(db,job["kind"],job["key"]),job["rev"])
+            if job["kind"]=="draft" and not job.get("workflow"):
+                job.update(workflow="director-v1",snapshot=upgraded,artReview=True)
+            if job.get("filmId"):
+                film=s.read(db,"film",job["filmId"])
+                s.record_event(job,"上次镜头委托等待核对",job.get("ended") or film.get("updated"))
+            job.pop("ended",None)
             job.update({"status":"提交中","started":time.time(),"note":""})
+            s.record_event(job,"已确认重新提交镜头委托",job["started"])
             s.put(db,"job",job)
         threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
     return s.public_job(job)
@@ -406,6 +525,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_error(404)
                 else:
                     self.file(films.ROOT/key/name,True)
+            elif re.fullmatch(r"/api/film/[a-f0-9]{32}/look",path):
+                with s.database() as db:
+                    film=s.read(db,"film",path.split("/")[3])
+                    draft=s.read(db,"draft",film["draft"]) if film["state"]=="look_review" else film.get("snapshot",{})
+                    if not draft.get("director",{}).get("art"):
+                        raise ValueError("这版尚未交回审美校样。")
+                    self.send_json({k:draft[k] for k in ("id","title","aspect","template","host","director","rev","shots")} |
+                                   {"canAccept":film["state"]=="look_review"})
             elif re.fullmatch(r"/api/draft/[a-f0-9]{32}",path):
                 with s.database() as db:
                     draft=s.read(db,"draft",path.rsplit("/",1)[1])
@@ -419,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ("/api/examples/paper","/api/examples/recording-headroom","/api/examples/return-receipt"):
                 name="recording-headroom" if path=="/api/examples/paper" else Path(path).name
                 self.send_json(json.loads((s.APP/"examples"/(name+".json")).read_text(encoding="utf-8")))
-            elif path in ("/","/index.html","/style.css","/model-picker.js","/shot-motion.js","/shot-motion.css","/paper-stage.js","/task-panel.js","/app.js") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
+            elif path in ("/","/index.html","/style.css","/model-picker.js","/shot-motion.js","/shot-motion.css","/paper-stage.js","/paper-set.js","/task-panel.js","/app.js","/lookbook.html","/lookbook.js","/lookbook.css") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
                 self.file(WEB / (path.lstrip("/") or "index.html"))
             else:
                 self.send_error(404)
@@ -485,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("表单格式无效。")
                 actions = {"/api/ip":s.save_ip, "/api/draft":s.create_draft, "/api/shot":s.save_shots, "/api/shot/preview":s.preview_shot,
                     "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
-                    "/api/film/start":start_film,"/api/film/approve":films.approve,
+                    "/api/film/start":start_film,"/api/film/approve":films.approve,"/api/film/accept-look":films.accept_look,
                     "/api/film/retry":lambda d:films.retry(d,asr,dispatch),
                     "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
                     "/api/character/start":start_character, "/api/task/cancel":s.cancel_job,
@@ -538,15 +665,15 @@ def main(open_browser=False,port=0):
         except (OSError,ValueError,KeyError):
             pass
     httpd=StudioServer(("127.0.0.1",port),Handler)
+    films.recover(pending_only=previous_alive)
     if not previous_alive:
-        films.recover()
         with s.database() as db:
             for job in s.rows(db,"job"):
                 if job["status"]=="已领取" and job.get("claimedVia")=="cli":
                     job.update(status="待核对",note="工作台上次退出时出图仍在进行，可核对后重试。")
                     s.put(db,"job",job)
                 if job["status"]=="提交中":
-                    job.update({"status":"待核对","note":"上次服务关闭前未收到完整回执，请先核对执行端。"})
+                    job.update({"status":"待核对","note":"上次服务关闭前未收到完整回执，请先核对执行端。","ended":time.time()})
                     s.put(db,"job",job)
     origin=f"http://127.0.0.1:{httpd.server_port}"
     with s.database() as db:

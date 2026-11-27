@@ -27,3 +27,11 @@
 .editor-directed{position:absolute;inset:27% 7% 31%;display:grid;place-items:center}
 .stage.wide .editor-directed{inset:13% 5% 24% 39%}
 .paper-machine{display:block;width:100%;height:100%;overflow:visible}
+.directed-scene{position:relative}
+.dir-links{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.directed-scene[data-framing="hero"] .dir-grid[data-count="3"]{grid-template-columns:1.8fr 1fr;grid-template-rows:1fr 1fr}
+.directed-scene[data-framing="hero"] .dir-grid[data-count="3"] .dir-card:first-child,
+.directed-scene[data-framing="fork"] .dir-grid[data-count="3"] .dir-card:first-child{grid-row:1/span 2}
+.directed-scene[data-framing="cutaway"] .dir-grid[data-count="3"]{grid-template-columns:1fr 1fr;grid-template-rows:1fr 1.2fr}
+.directed-scene[data-framing="cutaway"] .dir-grid[data-count="3"] .dir-card:last-child{grid-column:1/span 2}
+.directed-scene[data-framing="fork"] .dir-grid[data-count="3"]{grid-template-columns:1.2fr 1fr;grid-template-rows:1fr 1fr;gap:3cqw 9cqw}

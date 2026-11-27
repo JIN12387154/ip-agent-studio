@@ -15,6 +15,11 @@ function hasPlanner(target) {
   return Boolean(a?.configured || (a?.detected && a.planMode === "direct" && clientOrder.includes(target)));
 }
 
+function defaultPlanner() {
+  const saved = modelPreference("agent");
+  return hasPlanner(saved) ? saved : ["codex",...clientOrder,...apiOrder].find(hasPlanner) || "local";
+}
+
 function plannerName(route) {
   if (!route?.target) return "本机模板";
   const model = route.reportedModel || route.model || (route.mode === "queue" ? "客户端当前模型" : "客户端默认模型");
@@ -25,10 +30,12 @@ function buildPlannerFields() {
   const targets = [...clientOrder, ...apiOrder].filter(hasPlanner);
   return `<div class="planner-fields">
     <div class="pair">
-      <label>制作 Agent<select id="build-planner">${option("local","本机模板",build.plannerTarget)}${targets.map(k => option(k,providers[k].full,build.plannerTarget)).join("")}</select></label>
+      <label>编导模型来源<select id="build-planner">${targets.map(k => option(k,providers[k].full,build.plannerTarget)).join("")}${option("local",build.demo ? "本机模板演示" : "选择已连接的 Agent",build.plannerTarget)}</select></label>
       <div id="build-model-box" aria-live="polite"></div>
     </div>
     <div class="small" id="build-model-help"></div>
+    ${build.plannerTarget!=="local" ? `<label><input id="review-look" type="checkbox" ${build.reviewLook?"checked":""}> 先审关键画面和动作，再制作有声小样</label>` : ""}
+    ${build.source==="video" && (state.agents[build.plannerTarget]?.planMode==="queue" || build.plannerTarget==="codex" || apiPresets[build.plannerTarget]) ? `<label><input id="share-frames" type="checkbox" ${build.shareFrames?"checked":""}> 同时把原视频关键帧交给模型参考</label>` : ""}
   </div>`;
 }
 
@@ -72,8 +79,8 @@ async function loadModelField(scope, target, mode, refresh = false) {
   const selectId = scope + "-model";
   const stub = label => `<label>模型<select id="${selectId}" disabled><option>${label}</option></select></label>`;
   if (target === "local") {
-    box.innerHTML = stub("本机自动编排");
-    help.textContent = "选择已连接的 Agent，可用它的模型安排镜头和角色站位。";
+    box.innerHTML = stub(build?.demo ? "本机模板演示" : "请先选择编导模型");
+    help.innerHTML = build?.demo ? "将按此示例的本机模板渲染。" : link("agents","连接 Agent 或 API","textlink");
     modelChanged(scope, false);
     return;
   }

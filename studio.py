@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import contextmanager
 import shot_direction
+import director
 
 APP = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("IP_STUDIO_DATA", APP / ".local")).resolve()
@@ -117,6 +118,15 @@ def put(db, kind, data):
     return data
 
 
+def record_event(item, label, at=None):
+    at = time.time() if at is None else at
+    events = item.setdefault("activity", [])
+    if not events or events[-1]["label"] != label:
+        events.append({"at": at, "label": label})
+        del events[:-32]
+    item["activityAt"] = at
+
+
 def check_rev(record, rev):
     if record["rev"] != rev:
         raise ValueError("此版本已更新。请刷新查看最新内容，再保存修改。")
@@ -212,7 +222,7 @@ def create_draft(data):
             read(db, "series", series)
         draft = {"id": uid(), "ip": ip["id"], "host": ip, "title": string(data.get("title"), "作品标题", 90),
                  "template": template, "aspect": aspect, "source": source, "media": media, "shots": cues,
-                 "series": series, "rev": 1, "updated": time.time(), "by": "本地分镜", "timed": source != "text"}
+                 "series": series, "rev": 1, "updated": time.time(), "by": "本地素材拆分", "timed": source != "text"}
         return put(db, "draft", draft)
 
 
@@ -222,10 +232,13 @@ def edit_shot(draft, data):
         raise ValueError("镜头编号无效。")
     previous = draft["shots"][index]
     shot = {**previous,
-            "text":string(data.get("text"),"字幕",500),
+            "text":string(data.get("text"),"字幕",5000 if previous.get("sourceCues") else 500),
             "action":string(data.get("action"),"镜头动作",220),
             "side":enum(data.get("side",previous["side"]),["left","right","off"],"主持人位置"),
             "motion":enum(data.get("motion",previous.get("motion","enter")),MOTIONS,"动效")}
+    if shot["text"]!=previous["text"]:
+        shot.pop("sourceCues",None)
+        shot.pop("captions",None)
     if "direction" in data:
         return shot_direction.apply(shot,data["direction"])
     if previous.get("directionSource") in ("agent","manual") and shot["action"]==previous["action"]:
@@ -255,6 +268,8 @@ def save_shots(data):
         draft = read(db, "draft", data.get("id"))
         check_rev(draft, data.get("rev"))
         edited=edit_shot(draft,data)
+        if edited.get("sourceCues"):
+            edited["captions"]=director.captions(edited)
         draft["shots"][data["index"]]=edited
         draft.update({"rev": draft["rev"]+1, "updated": time.time(), "by": "手动修订"})
         return put(db, "draft", draft)
@@ -271,7 +286,7 @@ def make_series(data):
         return series
 
 
-def queue(kind, key, target, mode="queue", model="", film_id=None):
+def queue(kind, key, target, mode="queue", model="", film_id=None, directed=False, share_frames=False, art_review=False):
     enum(target, AGENTS, "Agent")
     enum(kind, ["draft","ip"], "任务类型")
     if kind == "ip" and target in {"doubao","openai","deepseek","qwen","localapi","customapi"}:
@@ -287,7 +302,8 @@ def queue(kind, key, target, mode="queue", model="", film_id=None):
                 return job
         task = put(db, "job", {"id": uid(), "kind": kind, "key": key, "rev": item["rev"], "target": target, "model":model, "filmId":film_id,
             "title": item.get("title") or item["name"], "mode":mode, "status": "提交中" if mode=="direct" else "待领取",
-            "created": time.time(), "note": "", "snapshot": item})
+            "created": time.time(), "note": "", "snapshot": item,
+            **({"workflow":"director-v1","shareFrames":share_frames is True,"artReview":art_review} if directed and kind=="draft" else {})})
         if film_id:
             film=read(db,"film",film_id)
             check_rev(item,film["rev"])
@@ -300,7 +316,7 @@ def queue(kind, key, target, mode="queue", model="", film_id=None):
 
 
 def public_job(job):
-    return {k:v for k,v in job.items() if k != "snapshot"}
+    return {k:v for k,v in job.items() if k not in ("snapshot","outline","directions")}
 
 
 def job_list(db):
@@ -338,6 +354,8 @@ def claim_job(key, target, via, model_used="", retry=False):
             job.update(status="已领取", claimed=time.time(), claimedVia=via, note="")
         elif via == "mcp" and job.get("claimedVia") == "handoff":
             job["claimedVia"] = via
+        if job.get("filmId") and via == "mcp" and not job.get("receivedByClient"):
+            job["receivedByClient"] = time.time()
         put(db, "job", job)
         return job, first
 
@@ -370,6 +388,15 @@ def brief(job):
                 "masterImage": str((APP/"web"/item["views"]["front"].lstrip("/")) if item["views"].get("front") in BUILTIN_VIEWS else (MEDIA / Path(item["views"]["front"]).name)) if item["views"].get("front") else None,
                 "deliverTo": str(INBOX / job["id"]), "requestedViews": {k:SLOTS[k] for k in requested_slots(item)},
                 "instruction":"按母图和外观说明绘制 requestedViews 中每个角度。将图片写入 deliverTo，使用视角键作文件名（如 side.png），工作台会自动收图。也可直接调用 deliver_character 交回文件映射。"+model_note}
+    if job.get("workflow")=="director-v1":
+        data=director.brief(job)
+        if data["stage"]=="outline":
+            data["delivery"]="先调用 deliver_outline 交回全片拆解，然后重新领取本任务读取第一批镜头。"
+            if job.get("shareFrames") and item.get("visualSurvey"):
+                data["keyframeSheet"]=str(MEDIA/item["media"]["id"]/"visual-survey-v1.jpg")
+        else:
+            data["delivery"]="用 deliver_storyboard 交回本批，每批保存后重新领取，直至所有镜头完成。"
+        return {"task":public_job(job),**data}
     return {"task": public_job(job), "role": item["host"]["name"], "persona": item["host"]["bio"],
             "template": item["template"], "aspect": item["aspect"],
             "shots": [{"index":i, "text":s["text"], "start":s["start"], "end":s["end"]} for i,s in enumerate(item["shots"])],
@@ -401,20 +428,82 @@ def finish_job(db, job, item, model_used):
     if model_used:
         job["reportedModel"]=model_used
     put(db, job["kind"], item)
-    job.update({"status": "已交回", "note": f"已保存到版本 {item['rev']}"})
+    job.update({"status": "已交回", "ended": time.time(), "note": f"已保存到版本 {item['rev']}"})
     put(db, "job", job)
     if job.get("filmId"):
         film=read(db,"film",job["filmId"])
         if film.get("assignment")==job["id"] and film.get("planPending"):
             film.update(snapshot=item,rev=item["rev"],planner=item["planner"],planComplete=True,updated=time.time())
+            record_event(film, f"已校验并保存 {len(item['shots'])} 个镜头", job["ended"])
             put(db,"film",film)
     return public_job(job)
 
 
-def deliver_shots(key, target, changes, model_used=""):
+def deliver_outline(key,target,outline,model_used="",attempt=None):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job=matching_job(db,key,target,"draft")
+        if job.get("workflow")!="director-v1" or (attempt is not None and job.get("started")!=attempt):
+            raise ValueError("这项委托未等待本次全片拆解。")
+        reported_model(job,model_used)
+        if job["status"] not in ("待领取","已领取","提交中","已交回"):
+            raise ValueError("委托已结束。")
+        plan=director.outline_for(job["snapshot"],outline,job.get("artReview"))
+        if job.get("outline")==plan:
+            return public_job(job)
+        if job.get("outline"):
+            raise ValueError("此版本已锁定全片镜头表。")
+        check_rev(read(db,"draft",job["key"]),job["rev"])
+        job.update(outline=plan,sceneCount=len(plan["scenes"]),completedShots=0,directions=[])
+        record_event(job,f"全片拆解已保存：{len(director.units(job['snapshot']))} 段原话编为 {job['sceneCount']} 镜")
+        put(db,"job",job)
+        return public_job(job)
+
+
+def save_directed_batch(db,job,changes,model_used):
+    if not job.get("outline"):
+        raise ValueError("请先交回覆盖全部原话的全片拆解。")
+    done=len(job["directions"])
+    start=changes[0].get("index") if isinstance(changes,list) and changes and isinstance(changes[0],dict) else None
+    if type(start) is not int or not 0 <= start <= done:
+        raise ValueError(f"下一批应从索引 {done} 开始。")
+    batch=director.directions_for(changes,start,job["sceneCount"])
+    for frame in job["outline"].get("art",{}).get("frames",[]):
+        offset=frame["shot"]-1-start
+        if 0<=offset<len(batch):
+            design=batch[offset]["direction"]
+            if design.get("framing","stage")!=frame["framing"]:
+                raise ValueError(f"第 {frame['shot']} 镜需要落实美术方案中的 {frame['framing']} 构图。")
+            if frame["shot"]==1 and all(next((b["op"] for b in design["beats"] if b["target"]==i),"")=="reveal" for i in range(len(design["objects"]))):
+                raise ValueError("开场的所有主体都在等待入场。请让主物从首帧可见。")
+    if start<done or job["status"]=="已交回":
+        if batch==job["directions"][start:start+len(batch)]:
+            return public_job(job)
+        raise ValueError("这批镜头与已保存的指令不一致。")
+    draft=read(db,"draft",job["key"])
+    check_rev(draft,job["rev"])
+    job["directions"].extend(batch)
+    done=len(job["directions"])
+    job["completedShots"]=done
+    record_event(job,f"可执行镜头已校验 {done} / {job['sceneCount']}")
+    if done < job["sceneCount"]:
+        put(db,"job",job)
+        return public_job(job)
+    draft["shots"]=director.assemble(job["snapshot"],job["outline"],job["directions"])
+    draft["director"]={**job["outline"],"style":draft["template"],"sourceCount":len(director.units(job["snapshot"]))}
+    return finish_job(db,job,draft,model_used)
+
+
+def deliver_shots(key, target, changes, model_used="", attempt=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         job = matching_job(db, key, target, "draft")
+        if attempt is not None and job.get("started") != attempt:
+            raise ValueError("这次调用已结束。")
+        if job.get("workflow")=="director-v1":
+            if job["status"] not in ("待领取","已领取","提交中","已交回"):
+                raise ValueError("委托已结束。")
+            return save_directed_batch(db,job,changes,reported_model(job,model_used))
         if job["status"] == "已交回":
             return public_job(job)
         if job["status"] not in ("待领取", "已领取", "提交中"):

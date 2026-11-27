@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<script src="gsap.min.js"></script><script src="shot-motion.js"></script><script src="paper-stage.js"></script><link rel="stylesheet" href="shot-motion.css">__PAPER_JS__
+<script src="gsap.min.js"></script><script src="shot-motion.js"></script><script src="paper-set.js"></script><script src="paper-stage.js"></script><link rel="stylesheet" href="shot-motion.css">__PAPER_JS__
 <style>
 @font-face{font-family:Studio;src:url('studio.ttf')}*{box-sizing:border-box}
 html,body{margin:0;width:100%;height:100%;overflow:hidden}#film{width:__WIDTH__px;height:__HEIGHT__px;position:relative;overflow:hidden;font-family:Studio,sans-serif;color:#29382e;background:#f7efdc;isolation:isolate}
@@ -32,6 +32,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}#film{width:__WIDTH__p
 .physical.with-directions:not(.wide) .device{top:24%;height:41%}
 .wide.with-directions.host-at-right .device{left:3%;width:67%}
 .wide.with-directions.host-at-right .headline{left:71.5%;right:5%;font-size:48px}
+.physical[data-framing="cutaway"]#film{background:radial-gradient(ellipse at 28% 19%,#faf0d7,#d4bf94)!important;color:#273d35}
+.physical[data-framing="cutaway"]:before{background-image:repeating-linear-gradient(0deg,#8b734b25 0 1px,transparent 1px 4px);opacity:.35}
+.physical[data-framing="cutaway"] .headline{color:#273d35;text-shadow:none}.physical[data-framing="cutaway"] .header{color:#273d35;border-color:#62766980}
+.physical.wide[data-framing="cutaway"] .headline{left:5%;right:24%;top:14%;font-size:46px}
+.physical.wide[data-framing="cutaway"] .device{left:8%;width:88%;top:16%;height:68%}
+.physical.wide[data-framing="cutaway"] .host{width:12%;height:22%;bottom:10%}
+.physical[data-framing="fork"]#film{background:radial-gradient(ellipse at 58% 30%,#394951,#1e2b36 75%)!important}
+.physical.wide[data-framing="fork"] .headline{left:5%;right:41%;top:15%;font-size:48px}
+.physical.wide[data-framing="fork"] .device{left:17%;width:82%;top:18%;height:67%}
 </style></head><body>
 <div id="film" class="__CLASS__" data-composition-id="ipfilm" data-width="__WIDTH__" data-height="__HEIGHT__" data-duration="__DURATION__" data-fps="30">
 <div class="header"><span id="program"></span><span class="chapter" id="chapter"></span></div><div class="headline" id="headline"></div><div class="device" id="device"></div>
@@ -59,6 +68,7 @@ function openShot(i){
  byId("film").classList.toggle("with-directions",Boolean(directed));
  byId("film").classList.toggle("host-at-right",s.side==="right");
  byId("film").classList.toggle("physical",Boolean(directed&&spec.style==="paper"));
+ byId("film").dataset.framing=s.direction?.framing||"stage";
  if(directed){
    const timeline=ShotMotion.timeline(spec.shots,i);
    art={...timeline,draw:spec.style==="paper"?PaperStage.mount(device,timeline.plan,spec.aspect==="9:16"):ShotMotion.mount(device,timeline.plan)};

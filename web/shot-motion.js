@@ -5,6 +5,13 @@ const ShotMotion = (() => {
   const labels = {reveal:"入场",focus:"聚焦",flip:"翻开","slide-left":"左移","slide-right":"右移",
     progress:"推进",block:"暂停",return:"回传",complete:"完成",stamp:"盖章",tick:"转动"};
   const faces = {
+    terminal:'<rect x="4" y="5" width="56" height="35" rx="4"/><path d="M5 14h54M12 21l6 4-6 4m12 0h9m-8 13h16"/>',
+    folder:'<path d="M4 13h19l5 5h30v23H5z"/><path d="M5 22h55l-6 19H5z"/>',
+    phone:'<rect x="19" y="2" width="27" height="44" rx="5"/><path d="M26 8h12m-8 32h6m-12-13 5-6 6 2 7-9"/>',
+    beacon:'<path d="M13 36h38v6H13zM19 34V22a13 13 0 0 1 26 0v12zM32 2v4M9 11l5 3m41-3-5 3"/>',
+    microphone:'<rect x="24" y="3" width="16" height="27" rx="8"/><path d="M18 21a14 14 0 0 0 28 0M32 36v8m-10 0h20"/>',
+    slider:'<rect x="15" y="3" width="34" height="42" rx="3"/><path d="M31 9v30m-7-17h15v6H24z"/>',
+    reel:'<circle cx="32" cy="24" r="19"/><circle cx="32" cy="24" r="5"/><path d="m21 13 7 7m16-8-8 9m7 13-8-7m-15 8 8-8"/>',
     card:'<rect x="9" y="9" width="47" height="32" rx="3"/><path d="M16 18h24m-24 8h14"/>',
     ticket:'<path d="M6 12h52v8a5 5 0 0 0 0 10v8H6v-8a5 5 0 0 0 0-10z"/><path d="M43 13v23m-28-15h18m-18 8h12"/>',
     envelope:'<path d="M5 11h54v29H5z"/><path d="m6 13 26 17 26-17M6 39l17-15m35 15L41 24"/>',
@@ -54,14 +61,43 @@ const ShotMotion = (() => {
     return state;
   }
 
+  function transfers(layer, links, points) {
+    const ns="http://www.w3.org/2000/svg";
+    const make=(tag,attrs,parent)=>{ const el=document.createElementNS(ns,tag); for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v);parent.append(el);return el; };
+    const tracks=(links||[]).map(link=>{
+      const [x,y]=points[link.from], [u,v]=points[link.to], mid=(x+u)/2, top=Math.max(16,Math.min(y,v)-64);
+      const group=make("g",{"class":"transfer"},layer);
+      make("path",{d:`M${x} ${y} Q${mid} ${top} ${u} ${v}`,fill:"none",stroke:"#c8874d","stroke-width":3,"stroke-dasharray":"6 5"},group);
+      const dot=make("circle",{r:7,fill:"#f1bd64",stroke:"#684829","stroke-width":2},group);
+      const label=make("text",{x:mid,y:(y+2*top+v)/4-9,"text-anchor":"middle","font-size":16,"font-weight":700,fill:"#333e37",stroke:"#f6e5c3","stroke-width":4,"paint-order":"stroke"},group);
+      label.textContent=link.label;
+      return {link,x,y,u,v,mid,top,group,dot};
+    });
+    return time=>tracks.forEach(({link,x,y,u,v,mid,top,group,dot})=>{
+      const t=clamp((time-link.at)/(link.until-link.at)), a=1-t;
+      group.setAttribute("opacity",time<link.at || time>link.until ? "0":"1");
+      dot.setAttribute("cx",a*a*x+2*a*t*mid+t*t*u);
+      dot.setAttribute("cy",a*a*y+2*a*t*top+t*t*v);
+    });
+  }
   function mount(root, plan) {
     const scene=element("div","directed-scene layout-"+plan.layout), grid=element("div","dir-grid");
+    scene.dataset.framing=plan.framing||"stage";
     grid.dataset.count=String(plan.objects.length);
     const props=plan.objects.map(buildProp);
     props.forEach(p=>grid.append(p.box)); scene.append(grid); root.replaceChildren(scene);
+    let drawLinks;
+    if(plan.links?.length){
+      const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+      svg.setAttribute("viewBox","0 0 840 455");svg.setAttribute("preserveAspectRatio","none");svg.setAttribute("class","dir-links");scene.append(svg);
+      const area=scene.getBoundingClientRect();
+      const points=props.map(p=>{const box=p.box.getBoundingClientRect();return [(box.left+box.width/2-area.left)*840/Math.max(1,area.width),(box.top+box.height*.32-area.top)*455/Math.max(1,area.height)];});
+      drawLinks=transfers(svg,plan.links,points);
+    }
     const tracks=props.map((_,i)=>plan.beats.filter(b=>b.target===i));
     return time => {
       const t=clamp(time);
+      if(drawLinks)drawLinks(t);
       let focus=-1;
       for (const b of plan.beats) if (b.at<=t && b.op==="focus") focus=b.target;
       props.forEach((p,i)=>{
@@ -81,16 +117,17 @@ const ShotMotion = (() => {
     const current=override||shots[index], plan=current.direction;
     if (!plan?.scene) return {plan,start:current.start,end:current.end};
     const props=JSON.stringify(plan.objects);
-    const same=s=>s?.direction?.scene===plan.scene && s.direction.layout===plan.layout && JSON.stringify(s.direction.objects)===props;
+    const same=s=>s?.direction?.scene===plan.scene && s.direction.layout===plan.layout && s.direction.framing===plan.framing && JSON.stringify(s.direction.objects)===props;
     let first=index,last=index;
     while(first>0&&same(shots[first-1]))first--;
     while(last+1<shots.length&&same(shots[last+1]))last++;
-    const start=shots[first].start,end=shots[last].end,span=Math.max(.001,end-start),beats=[];
+    const start=shots[first].start,end=shots[last].end,span=Math.max(.001,end-start),beats=[],links=[];
     for(let i=first;i<=last;i++){
       const shot=i===index?current:shots[i],len=shot.end-shot.start;
       for(const b of shot.direction.beats)beats.push({...b,at:(shot.start-start+b.at*len)/span,until:(shot.start-start+b.until*len)/span});
+      for(const b of shot.direction.links||[])links.push({...b,at:(shot.start-start+b.at*len)/span,until:(shot.start-start+b.until*len)/span});
     }
-    return {plan:{...plan,beats},start,end};
+    return {plan:{...plan,beats,...(links.length?{links}:{})},start,end};
   }
-  return {mount,labels,stateAt,timeline};
+  return {mount,labels,stateAt,timeline,transfers};
 })();

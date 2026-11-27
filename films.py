@@ -13,6 +13,7 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 
 import studio as s
+import production_events as events
 import shot_direction
 import voice_activity
 
@@ -35,17 +36,97 @@ def set_job(key,**values):
         db.execute("BEGIN IMMEDIATE")
         job=s.read(db,"film",key)
         job.update(values,updated=time.time())
+        if "phase" in values:
+            job.pop("renderProgress",None)
+            s.record_event(job,values["phase"],job["updated"])
         return s.put(db,"film",job)
 
 
 def public(job):
-    return {k:v for k,v in job.items() if k not in ("input","snapshot")}
+    return {k:v for k,v in job.items() if k not in ("input","snapshot","activity","activityAt","renderProgress")} | {
+        "hasLookboard":bool(job.get("snapshot",{}).get("director",{}).get("art"))}
+
+
+def visible_state(film, task):
+    if film["state"] == "sample_running" and film.get("planPending") and not film.get("planComplete"):
+        status = task.get("status")
+        if status == "待核对" or (not status and film.get("planIssue")):
+            return "needs_attention"
+        if status == "待领取" or (status == "已领取" and task.get("claimedVia") == "handoff"):
+            return "awaiting_agent"
+    return film["state"]
+
+
+def progress(film, task):
+    state = visible_state(film, task)
+    full = state in ("full_running", "full_failed", "complete")
+    start = (film.get("approved") if full else film.get("created")) or film["updated"]
+    timeline = []
+
+    def add(at, label):
+        if at and at >= start and label:
+            timeline.append({"at": at, "label": label})
+
+    add(start, "已确认小样，开始制作全片" if full else "已创建小样任务")
+    name = s.AGENTS.get(task.get("target"), "Agent")
+    if task:
+        direct = task.get("mode") == "direct"
+        add(task.get("created"), f"已为 {name} 创建镜头委托")
+        if direct:
+            add(task.get("started"), f"工作台开始调用 {name}")
+        else:
+            if task.get("claimedVia") == "handoff":
+                add(task.get("claimed"), "已准备客户端领取指令")
+            add(task.get("receivedByClient") or (task.get("claimed") if task.get("claimedVia") == "mcp" else None),
+                f"{name} 已领取镜头任务")
+        if task["status"] == "待核对":
+            add(task.get("ended") or film.get("updated"), "镜头委托已暂停，等待核对")
+        add(task.get("cancelled"), "已取消镜头委托")
+    for entry in (*film.get("activity", ()), *task.get("activity", ())):
+        add(entry["at"], entry["label"])
+    # Older projects only recorded the most recent film phase and assignment timestamps.
+    if not film.get("planPending") and not any(e["at"]==film.get("updated") and e["label"]==film.get("phase") for e in timeline):
+        add(film.get("updated"), film.get("phase"))
+    timeline.sort(key=lambda e:e["at"])
+    last = timeline[-1]
+    last_at = max(last["at"], film.get("activityAt",0), task.get("activityAt",0))
+    title, detail = last["label"], ""
+    pending = film.get("planPending") and not film.get("planComplete")
+    if state == "needs_attention":
+        title = f"小样暂停，{name} 的镜头委托待核对"
+        detail = (task.get("note") or film.get("phase") or "") + " 视频尚未开始渲染。"
+    elif state == "awaiting_agent":
+        title = f"等待 {name} 领取任务"
+        detail = "在客户端打开这期委托。收到镜头安排后，工作台会自动开始制作小样。"
+    elif pending:
+        if task.get("mode") != "direct":
+            title = f"{name} 已领取，等待交回镜头"
+        if task.get("sceneCount"):
+            detail=f"全片已拆成 {task['sceneCount']} 镜，已校验 {task.get('completedShots',0)} 镜。逐镜指令齐全后自动绘制小样。"
+        else:
+            detail = f"正在等 {name} 交回全片镜头安排，视频尚未开始渲染。"
+    elif state.endswith("_failed"):
+        title, detail = film["phase"], film.get("error","")
+    elif state == "sample_ready":
+        title = "小样已可以播放"
+    elif state == "look_review":
+        title = "请审看构图和关键动作"
+        detail = "校样使用本期角色、镜头与绘图代码。采用这版画面方向后开始制作有声小样。"
+    elif state == "complete":
+        title = "全片已可以播放"
+    return {"title":title, "detail":detail, "started": start, "lastAt":last_at, "now":time.time(),
+            "events":timeline[-32:], "frames":film.get("renderProgress"),
+            "canRetryAgent":state=="needs_attention" and task.get("mode")=="direct"}
 
 
 def status(key):
     with s.database() as db:
+        db.execute("BEGIN")
         job=s.read(db,"film",key)
         out=public(job)
+        task=s.read(db,"job",job["assignment"]) if job.get("assignment") else {}
+        out["state"]=visible_state(job,task)
+        out["progress"]=progress(job,task)
         out["current"]=not job.get("draft") or s.read(db,"draft",job["draft"])["rev"]==job.get("rev")
         return out
 
@@ -69,6 +150,7 @@ def start(data,asr,submit_plan=None):
                 draft={**draft,"id":s.uid(),"rev":1,"aspect":chosen,"series":"","updated":time.time()}
                 s.put(db,"draft",draft)
             existing=next((j for j in s.rows(db,"film") if j.get("draft")==draft["id"] and j.get("rev")==draft["rev"]
+                           and bool(j.get("reviewLook"))==(data.get("reviewLook") is True)
                            and (not planner or j.get("planner")==planner) and j["state"]!="sample_failed"),None)
             if existing:
                 return public(existing)
@@ -95,6 +177,8 @@ def start(data,asr,submit_plan=None):
             job["planner"]=planner
         elif draft and draft.get("planner"):
             job.update(planner=draft["planner"],planComplete=True)
+        if data.get("reviewLook") is True:
+            job["reviewLook"]=True
         s.put(db,"film",job)
     POOL.submit(produce,job["id"],False,asr,submit_plan)
     return public(job)
@@ -124,21 +208,42 @@ def approve(data):
         if job["state"] not in ("sample_ready","full_failed") or not sample.is_file() or digest(sample)!=job["sampleHash"]:
             raise ValueError("当前小样尚未通过文件校验，请先重新制作小样。")
         job.update(state="full_running",phase="已确认这版小样，准备生成全片",approved=time.time(),updated=time.time(),error="")
+        job.pop("renderProgress",None)
         s.put(db,"film",job)
     POOL.submit(produce,job["id"],True,None)
     return public(job)
 
 
-def recover():
+def accept_look(data):
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job=s.read(db,"film",data.get("id"))
+        draft=s.read(db,"draft",job["draft"])
+        s.check_rev(draft,data.get("rev"))
+        if job.get("lookAccepted")==draft["rev"]:
+            return public(job)
+        if job["state"]!="look_review" or not draft.get("director",{}).get("art") or data.get("confirmed") is not True:
+            raise ValueError("请在本期的审美校样中确认当前版本。")
+        job.update(state="sample_running",phase="已采用画面方向，准备制作有声小样",updated=time.time(),
+                   rev=draft["rev"],snapshot=draft,lookAccepted=draft["rev"])
+        s.record_event(job,job["phase"],job["updated"])
+        s.put(db,"film",job)
+    POOL.submit(produce,job["id"],False,None)
+    return public(job)
+
+
+def recover(pending_only=False):
     with s.database() as db:
         for job in s.rows(db,"film"):
             if job.get("planPending") and job["state"]=="sample_running":
                 with _waiting_lock:
                     _waiting.add(job["id"])
                 continue
-            if job["state"] in ("sample_running","full_running"):
+            if not pending_only and job["state"] in ("sample_running","full_running"):
                 job.update(state="full_failed" if job["state"]=="full_running" else "sample_failed",
-                           error="上次服务在制作期间退出，可以继续重试。",phase="制作已中断")
+                           error="上次服务在制作期间退出，可以继续重试。",phase="制作已中断",updated=time.time())
+                job.pop("renderProgress",None)
+                s.record_event(job,job["phase"],job["updated"])
                 s.put(db,"film",job)
 
 
@@ -156,10 +261,12 @@ def advance_agents():
                 pass
             elif film.get("planComplete"):
                 film.update(planPending=False,planIssue=False,phase="分镜已交回，准备渲染小样",updated=time.time())
+                s.record_event(film,film["phase"],film["updated"])
                 s.put(db,"film",film)
                 ready=True
             elif s.read(db,"draft",film["draft"])["rev"]!=task["rev"]:
                 film.update(state="sample_failed",planPending=False,phase="草稿已更新",error="请从最新草稿重新制作小样。",updated=time.time())
+                s.record_event(film,film["phase"],film["updated"])
                 s.put(db,"film",film)
             else:
                 issue=task["status"]=="待核对"
@@ -174,10 +281,14 @@ def advance_agents():
             POOL.submit(produce,key,False,None)
 
 
-def run(cmd,folder,env=None,timeout=300):
+def run(cmd,folder,env=None,timeout=300,on_line=None):
     with (folder/"production.log").open("ab") as log:
-        result=subprocess.run([str(x) for x in cmd],cwd=folder,stdout=log,stderr=subprocess.STDOUT,env=env,timeout=timeout,creationflags=HIDDEN)
-    if result.returncode:
+        command=[str(x) for x in cmd]
+        if on_line:
+            code=events.follow(command,folder,on_line,env=env,log=log,timeout=timeout)
+        else:
+            code=subprocess.run(command,cwd=folder,stdout=log,stderr=subprocess.STDOUT,env=env,timeout=timeout,creationflags=HIDDEN).returncode
+    if code:
         raise RuntimeError(f"{Path(str(cmd[0])).stem} 执行失败。请查看本期制作日志。")
 
 
@@ -185,12 +296,17 @@ def audio_plan(draft,folder):
     shots=[dict(shot_direction.ensure(sh)) for sh in draft["shots"]]
     wav=folder/"voice.wav"
     if draft["source"]=="text":
-        (folder/"speech.json").write_text(s.packed([sh["text"] for sh in shots]),encoding="utf-8-sig")
-        run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",s.APP/"speech.ps1","-Folder",folder],folder,timeout=max(120,len(shots)*9))
+        pieces=[]
+        for sh in shots:
+            if sh.get("sourceCues"):
+                sh["sourceCues"]=[dict(c) for c in sh["sourceCues"]]
+            pieces.extend(sh.get("sourceCues") or [sh])
+        (folder/"speech.json").write_text(s.packed([c["text"] for c in pieces]),encoding="utf-8-sig")
+        run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",s.APP/"speech.ps1","-Folder",folder],folder,timeout=max(120,len(pieces)*9))
         total=0
         with wave.open(str(wav),"wb") as out:
             out.setparams((1,2,22050,0,"NONE","not compressed"))
-            for i,sh in enumerate(shots):
+            for i,sh in enumerate(pieces):
                 part=folder/f"voice-{i:04}.wav"
                 with wave.open(str(part),"rb") as voice:
                     if (voice.getnchannels(),voice.getsampwidth(),voice.getframerate())!=(1,2,22050) or voice.getnframes()<1:
@@ -200,6 +316,9 @@ def audio_plan(draft,folder):
                     total+=voice.getnframes()
                     sh["end"]=total/22050
                 part.unlink()
+        for sh in shots:
+            if sh.get("sourceCues"):
+                sh.update(start=sh["sourceCues"][0]["start"],end=sh["sourceCues"][-1]["end"])
         length=total/22050
     else:
         run(["ffmpeg","-y","-v","error","-i",s.MEDIA/draft["media"]["file"],"-map","0:a:0","-vn","-ar","48000","-c:a","pcm_s16le",wav],folder)
@@ -219,7 +338,7 @@ def materials(job,folder):
         raise ValueError("这个版本缺少主持人母图，请选择已有形象的角色制作。")
     host=s.APP/"web"/front.lstrip("/") if front in s.BUILTIN_VIEWS else s.MEDIA/Path(s.check_view(front)).name
     shutil.copy2(host,folder/"host.webp")
-    for asset in ("shot-motion.js","shot-motion.css","paper-stage.js"):
+    for asset in ("shot-motion.js","shot-motion.css","paper-stage.js","paper-set.js"):
         shutil.copy2(s.APP/"web"/asset,folder/asset)
     modules=s.APP/"node_modules"
     shutil.copy2(modules/"gsap/dist/gsap.min.js",folder/"gsap.min.js")
@@ -270,7 +389,27 @@ def encode(key,spec,folder,full):
     set_job(key,phase=f"检查{phase}画面与时间线")
     run(["node",cli,"check",folder],folder,env,timeout=180)
     set_job(key,phase=f"编码{phase} · {seconds:.1f} 秒")
-    run(["node",cli,"render",folder,"--workers","1","--fps",str(FPS),"--quality","standard","--output",video],folder,env,max(360,int(seconds*12)))
+    last_label, last_write = "", 0
+
+    def report_frame(line):
+        nonlocal last_label, last_write
+        item = events.render_signal(line)
+        if not item:
+            return False
+        now = time.monotonic()
+        if item["label"] != last_label or now - last_write >= .8 or ("total" in item and item["done"] == item["total"]):
+            with s.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                record = s.read(db,"film",key)
+                if record.get("renderProgress") != item:
+                    s.record_event(record,item["label"])
+                    record["renderProgress"] = item
+                    s.put(db,"film",record)
+            last_label, last_write = item["label"], now
+        return True
+
+    run(["node",cli,"render",folder,"--workers","1","--fps",str(FPS),"--quality","standard","--output",video],
+        folder,env,max(360,int(seconds*12)),report_frame)
     set_job(key,phase=f"合成声音并校验{phase}")
     tmp=folder/(name+".pending.mp4")
     run(["ffmpeg","-y","-v","error","-i",video,"-i",folder/"voice.wav","-map","0:v:0","-map","1:a:0","-c:v","copy","-af","apad","-c:a","aac","-ar","48000","-b:a","144k","-t",f"{seconds:.8f}","-metadata","comment=制作工具：不露脸 IP 创作台（作者：地球带货日记）","-movflags","+faststart",tmp],folder)
@@ -301,14 +440,19 @@ def produce(key,full,asr,submit_plan=None):
                     set_job(key,phase="正在本机识别原声和字幕")
                     asr(data["media"])
                 draft=s.create_draft(data)
-                job=set_job(key,draft=draft["id"],rev=draft["rev"],snapshot=draft)
+                job=set_job(key,draft=draft["id"],rev=draft["rev"],snapshot=draft,phase=f"已整理 {len(draft['shots'])} 段口播")
             if job.get("planner") and not job.get("planComplete"):
                 if not submit_plan:
                     raise ValueError("未找到所选模型的制作入口，请重新打开制作页。")
                 route=job["planner"]
+                if job["snapshot"]["source"]=="video":
+                    set_job(key,phase="正在按时间扫描全片画面变化，提取关键帧")
                 submit_plan({"kind":"draft","id":job["draft"],**route,"confirmed":True},film_id=key)
                 with _waiting_lock:
                     _waiting.add(key)
+                return
+            if job.get("reviewLook") and job["snapshot"].get("director",{}).get("art") and not job.get("lookAccepted"):
+                set_job(key,state="look_review",phase="逐镜指令已齐，三张审美校样待确认")
                 return
             set_job(key,phase="正在合成中文配音" if job["snapshot"]["source"]=="text" else "正在对齐原声与画面")
             spec=materials(job,folder)

@@ -3,7 +3,7 @@ import math
 import re
 
 LAYOUTS = ("sequence", "compare", "focus")
-KINDS = ("card", "ticket", "envelope", "stamp", "dial", "slider", "microphone", "reel")
+KINDS = ("card", "ticket", "envelope", "stamp", "dial", "slider", "microphone", "reel", "terminal", "folder", "phone", "beacon")
 OPS = ("reveal", "focus", "flip", "slide-left", "slide-right", "progress", "block", "return", "complete", "stamp", "tick")
 PRESETS = {"主持人提问", "图解展开", "指向重点", "收束观点"}
 VERBS = (
@@ -21,7 +21,9 @@ NOUNS = re.compile(r"增益推杆|增益推子|电平表|压力表|温度表|仪
 GUIDE = {
     "purpose":"先按台词判断观众需要看清的关系，再决定物件、出场顺序与状态。应能从画面验证动作。只用输入已给的信息。",
     "layout":list(LAYOUTS), "objectKinds":list(KINDS), "operations":list(OPS),
+    "framing":"美术校样指定的构图填入 direction.framing：hero 取一个主物特写，cutaway 用剖面展开结构，fork 用岔路表达判断，stage 为常规同台。前面三种最多三件主物。",
     "initial":"物件可用 initial 设置表针、推杆或进度的初值，取 0 到 1。",
+    "links":"表达指挥、传递、返工、审核时可给 links 数组。每条含 from、to（物件索引）、label（短动词）、at、until。代码会在两个具体物件间绘制带时机的传递轨迹。terminal 是执行窗口，folder 是文件夹，phone 是手机，beacon 是监控灯。",
     "rules":"每镜 1–6 个物件、1–24 个动作。target 是本镜 objects 的零基序号。at 和 until 是本镜实际时长的比例，0≤at<until≤1。按 at 排序，同一物件的动作不可重叠，不同物件可同时工作。progress 必须给 0–1 的 value，block 可给停下时的 value。可给本镜短标题 title。相邻镜要承接时使用同一个 scene、layout 与相同的 objects 顺序。圆表、推杆、线轴、信封等按语义选用，主件在变化时让名称保持稳定，并留出结果停留时间。",
     "example":{"layout":"sequence","objects":[{"label":"工单","kind":"ticket"},{"label":"回执","kind":"envelope"}],
                "beats":[{"target":0,"op":"progress","at":0.05,"until":0.38,"value":0.55},
@@ -72,6 +74,24 @@ def validate(plan):
         last_start, end_by_target[target] = at, until
         cues.append(cue)
     normalized = {"layout":plan["layout"],"objects":targets,"beats":cues}
+    if "framing" in plan:
+        framing=plan["framing"]
+        if framing not in ("stage","hero","cutaway","fork") or (framing!="stage" and len(targets)>3):
+            raise ValueError("主物特写、结构剖面和判断岔道支持一至三件主物；多物件请用 stage。")
+        normalized["framing"]=framing
+    if "links" in plan:
+        links=plan["links"]
+        if not isinstance(links,list) or len(links)>12:
+            raise ValueError("每镜最多 12 条物件连线。")
+        normalized["links"]=[]
+        for link in links:
+            if not isinstance(link,dict):
+                raise ValueError("连线格式有误。")
+            a,b,label=link.get("from"),link.get("to"),link.get("label")
+            at,until=fraction(link.get("at")),fraction(link.get("until"))
+            if any(type(i) is not int or not 0<=i<len(targets) for i in (a,b)) or a==b or until<=at or not isinstance(label,str) or not 1<=len(label.strip())<=12 or not label.isprintable():
+                raise ValueError("连线需要两个不同的有效物件、短动词和有效时间。")
+            normalized["links"].append({"from":a,"to":b,"at":at,"until":until,"label":label.strip()})
     for key in ("scene","title"):
         if key in plan:
             val=plan[key]
