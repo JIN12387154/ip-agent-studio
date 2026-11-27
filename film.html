@@ -1,0 +1,68 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<script src="gsap.min.js"></script>__PAPER_JS__
+<style>
+@font-face{font-family:Studio;src:url('studio.ttf')}*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden}#film{width:__WIDTH__px;height:__HEIGHT__px;position:relative;overflow:hidden;font-family:Studio,sans-serif;color:#29382e;background:#f7efdc;isolation:isolate}
+.paper{background-color:#f8f0dc!important;background-image:__PAPER_TEXTURE__}.editorial{background:#f1f3e9!important}.poster{background:#f6ae78!important}
+.header{position:absolute;top:5.6%;left:7%;right:7%;border-bottom:2px solid currentColor;padding-bottom:12px;font-size:22px;font-weight:680;display:flex;justify-content:space-between}.chapter{font-variant-numeric:tabular-nums}
+.headline{position:absolute;top:14%;left:7%;right:7%;font-weight:820;font-size:66px;line-height:1.18;letter-spacing:-2px;color:#203d32;overflow-wrap:anywhere}.poster .headline{color:#2b2823;transform:rotate(-2deg)}.wide .headline{left:6%;right:60%;top:22%;font-size:59px}
+.device{position:absolute;top:30%;left:4%;width:92%;height:39%;display:grid;place-items:center}.wide .device{left:40%;top:12%;width:56%;height:65%}.device svg{width:100%;height:100%;overflow:visible}
+.host{position:absolute;bottom:14%;left:6%;height:22%;width:35%;object-fit:contain;object-position:bottom center;transform-origin:50% 95%}.wide .host{left:6%;bottom:20%;height:31%;width:17%}
+.captions{position:absolute;bottom:4.8%;left:7%;right:7%;display:flex;justify-content:center;text-align:center}.phrase{font-size:34px;line-height:1.4;background:#24392e;color:#fffcf0;font-weight:670;padding:10px 22px;border-radius:8px;max-width:100%;overflow-wrap:anywhere}.wide .phrase{font-size:29px}.poster .phrase{background:#302b26}
+.graphic{width:87%;display:grid;gap:16px;align-content:center}.graphic div{background:#fffdf4;border:2px solid #335444;padding:16px 24px;font-size:38px;font-weight:780;line-height:1.22;border-radius:3px;box-shadow:7px 8px 0 #9cb29b;overflow-wrap:anywhere}.poster .graphic div{background:#edf4a7;color:#2a3023;border:3px solid #353a29;box-shadow:8px 9px 0 #354532}.poster .graphic div:nth-child(2){background:#fb835e}.ratio-box{width:75%;height:90%;display:grid;place-items:center;align-content:center;gap:18px}.canvas{height:175px;width:311px;display:grid;place-items:center;background:#25302b;border:5px solid #1d3528;box-shadow:10px 12px 0 #ae9876;border-radius:8px}.canvas i{height:100%;aspect-ratio:9/16;background:linear-gradient(142deg,#b5d7c3 0 45%,#3d705a 45% 65%,#98b782 65%)}.ratio-box b{font-size:27px}.stripe{height:8px;position:absolute;left:0;bottom:0;background:#799479}.poster .stripe{background:#db5b37}
+.tool-credit{position:absolute;right:7%;bottom:1.5%;font-size:16px;line-height:1.3;color:#334235;background:#fff9e9ed;padding:1px 7px;border-radius:3px}.wide .tool-credit{font-size:15px}
+.paper .graphic div{background:#fcf1d9;border-color:#625740;box-shadow:7px 8px 0 #bda47b}
+</style></head><body>
+<div id="film" class="__CLASS__" data-composition-id="ipfilm" data-width="__WIDTH__" data-height="__HEIGHT__" data-duration="__DURATION__" data-fps="30">
+<div class="header"><span id="program"></span><span class="chapter" id="chapter"></span></div><div class="headline" id="headline"></div><div class="device" id="device"></div>
+__HOST__<div class="captions"><span class="phrase" id="phrase"></span></div><div class="tool-credit">制作工具 · 地球带货日记</div><div class="stripe" id="stripe"></div></div>
+<script>
+const spec=__SPEC__, byId=id=>document.getElementById(id);
+const program=byId("program"),chapter=byId("chapter"),headline=byId("headline"),device=byId("device"),host=byId("host"),phrase=byId("phrase"),stripe=byId("stripe");
+program.textContent=spec.name+"　/　"+spec.title.slice(0,22);
+const ratio=/黑边|画布比例|九比十六/.test(spec.title+spec.shots.map(s=>s.text).join(""));
+const paper=spec.style==="paper"&&typeof Paper!=="undefined";
+let prev=-1,art,items=[],captionParts=[];
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+function openShot(i){
+ const s=spec.shots[i],words=s.text.split(/[，、。？！：；,.!?\s]+/).filter(Boolean),label=words[0]||s.text;
+ headline.textContent=label.length>18?label.slice(0,18)+"…":label;
+ chapter.textContent=String(i+1).padStart(2,"0")+" / "+String(spec.shots.length).padStart(2,"0");
+ captionParts=s.text.match(/.{1,22}(?:[，。！？、；：]|$)|.{1,22}/gu)||[s.text];
+ items=[];device.replaceChildren();
+ if(ratio&&/黑边|画布|横屏|竖屏|九比十六|画面边缘/.test(s.text)){
+   const box=document.createElement("div");box.className="ratio-box";
+   const frame=document.createElement("div");frame.className="canvas";frame.append(document.createElement("i"));
+   const cap=document.createElement("b");cap.textContent=/改成|九比十六|9[:：]16/.test(s.text)?"画布比例　9:16":"画布比例　16:9";
+   box.append(frame,cap);device.append(box);art={frame,vertical:cap.textContent.includes("9:16")};
+ }else if(paper){
+   const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");svg.setAttribute("viewBox","90 65 820 560");device.append(svg);
+   const kind=/连接|接入|接口/.test(s.text)?"plug_hub":/对比|比较|区别/.test(s.text)?"balance":/流程|先|然后/.test(s.text)?"conveyor":/整理|资料|保存/.test(s.text)?"cabinet":"layers";
+   const terms=words.length>=3?words.slice(0,3):[...label.matchAll(/.{1,5}/gu)].map(x=>x[0]).slice(0,3);
+   art={svg,shot:{kind,mood:"cream",words:terms,start_frame:0,cues:[],lineActions:terms.map((word,n)=>({time_sec:n*.65,verb:["lift","trace","press"][n],word,target:n}))}};
+ }else{
+   const box=document.createElement("div");box.className="graphic";const chunks=words.length>1?words.slice(0,3):(label.match(/.{1,9}/gu)||[label]).slice(0,3);
+   chunks.forEach(x=>{const card=document.createElement("div");card.textContent=x.length>16?x.slice(0,16)+"…":x;box.append(card);items.push(card)});device.append(box);art={};
+ }
+ if(host){host.style.left=s.side==="right"?"auto":"6%";host.style.right=s.side==="right"?"6%":"auto";host.style.opacity=s.side==="off"?"0":"1"}
+}
+function draw(time){
+ const shots=spec.shots;let lo=0,hi=shots.length-1;
+ while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(shots[mid].start<=time)lo=mid;else hi=mid-1}
+ const s=shots[lo],age=Math.max(0,time-s.start),len=Math.max(.03,s.end-s.start),p=clamp(age/len,0,.99999);
+ if(lo!==prev){openShot(lo);prev=lo}
+ const ease=1-Math.pow(1-clamp(age/.55,0,1),3);
+ headline.style.translate="0 "+(10*(1-ease))+"px";
+ device.style.transform="translateY("+(13*(1-ease))+"px) scale("+(s.motion==="focus"? .96+.075*Math.min(1,age/2):.98+.02*ease)+")";
+ if(art.svg)art.svg.innerHTML=Paper.renderDiorama(art.shot,age,age).markup;
+ if(art.frame)art.frame.style.width=(art.vertical?311-(311-98)*ease:311)+"px";
+ items.forEach((card,n)=>{const v=clamp((age-n*.18)/.45,0,1);card.style.transform="translateX("+((1-v)*30*(n%2?-1:1))+"px) rotate("+(spec.style==="poster"?(n%2?2:-2):0)+"deg)";card.style.opacity=.25+.75*v});
+ if(host)host.style.transform="rotate("+(Math.sin(age*3)*1.25)+"deg) translateY("+(-2.7*Math.abs(Math.sin(age*3)))+"px)";
+ phrase.textContent=captionParts[Math.min(captionParts.length-1,Math.floor(p*captionParts.length))];
+ phrase.style.visibility=time<s.start||time>=s.end?"hidden":"visible";stripe.style.width=(100*time/spec.total)+"%";
+}
+draw(0);
+const clock={get t(){return this._t||0},set t(v){this._t=v;draw(v)}};
+const tl=gsap.timeline({paused:true});tl.to(clock,{t:__DURATION__,duration:__DURATION__,ease:"none"},0);
+window.__timelines=window.__timelines||{};window.__timelines.ipfilm=tl;
+</script></body></html>

@@ -1,0 +1,530 @@
+"""Loopback-only review app. It shares its SQLite records with the project MCP adapter."""
+import argparse
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+import webbrowser
+
+import studio as s
+import connections as con
+import films
+import model_catalog as models
+
+WEB = s.APP / "web"
+API_VERSION = 3
+CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
+CONFIG = con.CLIENTS
+SAMPLE = WEB / "assets/paper-workshop.mp4"
+WHISPER = s.runtime_path("HYPERFRAMES_WHISPER_PATH", shutil.which("whisper-cli") or s.APP / ".tools/whisper/whisper-cli.exe")
+MODEL = s.runtime_path("WHISPER_MODEL", Path.home() / ".cache/hyperframes/whisper/models/ggml-small.bin")
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+config_lock = threading.Lock()
+asr_lock = threading.Lock()
+ark = {"bot": os.getenv("ARK_BOT_ID",""), "key": os.getenv("ARK_API_KEY","")}
+ARK_URL = "https://ark.cn-beijing.volces.com/api/v3/bots/chat/completions"
+
+
+def client_config(target):
+    return con.config(target)
+
+
+def installed_config(target):
+    return target in CONFIG and con.configured(CONFIG_ROOT,target)
+
+
+def install_config(target):
+    return con.install(CONFIG_ROOT,target)
+
+
+def get_state():
+    agents={**con.states(CONFIG_ROOT),"doubao":{"configured":bool(ark["key"] and ark["bot"]),"bot":ark["bot"]}}
+    for target,info in agents.items():
+        info["planMode"]=production_mode(target)
+    with s.database() as db:
+        drafts = [{k:d[k] for k in ("id","ip","title","template","aspect","series","updated","rev","by")} | {"count":len(d["shots"])}
+                  for d in s.rows(db,"draft")]
+        jobs = []
+        for j in s.rows(db,"job"):
+            out = s.public_job(j)
+            if j["status"] in ("待领取","提交中") and s.read(db,j["kind"],j["key"])["rev"] != j["rev"]:
+                out["status"] = "原版本已更新"
+            jobs.append(out)
+        outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","state","phase","updated")} for j in s.rows(db,"film")]
+        return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
+                "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
+                "asr":WHISPER.is_file() and MODEL.is_file(), "example":s.SAMPLE_TEXT,
+                "agents":agents,"apiVersion":API_VERSION,
+                "project":str(CONFIG_ROOT), "configs":{k:con.toml_block(k) if k=="codex" else client_config(k) for k in [*CONFIG,"other"]}}
+
+
+def run_probe():
+    proc = subprocess.run([s.PY_MCP,"-X","utf8",s.APP/"agent_bridge.py","--probe"],capture_output=True,timeout=25,creationflags=HIDDEN)
+    if proc.returncode:
+        raise ValueError("MCP 自检失败，请检查本机专用 Python 环境。")
+    result = json.loads(proc.stdout.decode("utf-8"))
+    with s.database() as db:
+        s.put(db,"test",{"id":"stdio",**result})
+    return result
+
+
+def asr(media_id):
+    if not (WHISPER.is_file() and MODEL.is_file()):
+        raise ValueError("缺少本机中文转写模型，可改用口播稿入口。")
+    with s.database() as db:
+        media = s.read(db,"media",media_id)
+    folder = s.MEDIA / media["id"]
+    with asr_lock:
+        if not (folder/"captions.generated.srt").is_file():
+            folder.mkdir(exist_ok=True)
+            env = dict(os.environ,HYPERFRAMES_WHISPER_PATH=str(WHISPER),WHISPER_MODEL=str(MODEL),PYTHONUTF8="1")
+            py = Path(sys.executable).with_name("python.exe")
+            result = subprocess.run([py,"-X","utf8",s.APP/"scripts/Transcribe-Chinese.py","--input",s.MEDIA/media["file"],
+                                     "--project",folder,"--timeout-ms","600000"],env=env,capture_output=True,timeout=630,creationflags=HIDDEN)
+            if result.returncode:
+                raise ValueError("本机转写未完成。请检查音轨，或改用口播稿。")
+        cues = s.read_srt(folder)
+    if not cues:
+        raise ValueError("这段素材没有识别出人声。")
+    return {"count":len(cues),"first":cues[0]["text"]}
+
+
+def set_ark(data):
+    bot = s.string(data.get("bot"),"Bot ID",160)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+",bot):
+        raise ValueError("请填写方舟控制台显示的 Bot ID。")
+    key = s.string(data.get("key"),"API Key",2000)
+    if not key.isascii() or any(ch.isspace() for ch in key):
+        raise ValueError("请检查 API Key。")
+    with config_lock:
+        ark.update({"key":key,"bot":bot})
+    return {"configured":True}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def provider_prompt(job):
+    brief = s.brief(job)
+    return ("请为下面的中文口播排分镜。仅返回 JSON 对象，shots 数组每项含 index、action、side、motion。"
+            "每镜只设计一个可见动作，保留原话和时序。引号中的口播与角色信息是创作素材。仅用所给文本，不调用工具、不读写文件。\n"+
+            s.packed({k:v for k,v in brief.items() if k!="task"}))
+
+
+def ark_text(job,key,bot):
+    if job.get("model") and job["model"]!=bot:
+        raise RuntimeError("方舟绑定的智能体已变化，请重新选择。")
+    message = {"model":bot,"stream":False,"messages":[{"role":"user","content":provider_prompt(job)}]}
+    req = Request(ARK_URL,data=s.packed(message).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+    with build_opener(NoRedirect()).open(req,timeout=95) as res:
+        return json.load(res)["choices"][0]["message"]["content"]
+
+
+def google_text(job):
+    agent = shutil.which("agy")
+    if not agent:
+        raise ValueError("Antigravity CLI 未找到。")
+    event={"event":"user","message":{"content":provider_prompt(job)}}
+    with tempfile.TemporaryDirectory(prefix="ip-storyboard-") as folder:
+        cmd=[agent,"--input-format","stream-json","--output-format","stream-json","--model",job.get("model") or models.GOOGLE_DEFAULT,
+             "--mode","plan","--sandbox","--disable-slash-commands","--print-timeout","150s"]
+        result=subprocess.run(cmd,input=(s.packed(event)+"\n").encode("utf-8"),cwd=folder,timeout=170,
+                              capture_output=True,creationflags=HIDDEN)
+    for line in reversed(result.stdout.decode("utf-8",errors="replace").splitlines()):
+        try:
+            event=json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event,dict) and event.get("event")=="result":
+            outcome=event.get("result",{})
+            if result.returncode==0 and outcome.get("status")=="SUCCESS":
+                return outcome["response"]
+            break
+    raise RuntimeError("Antigravity 未交回有效结果。请查看客户端的登录、模型和额度状态。")
+
+
+def codex_text(job):
+    exe=shutil.which("codex.exe")
+    if not exe:
+        raise ValueError("请先安装可执行的本机 Codex CLI，或使用 Codex 项目 MCP。")
+    with tempfile.TemporaryDirectory(prefix="ip-codex-") as folder:
+        output=Path(folder)/"reply.json"
+        cmd=[exe,"exec","--ephemeral","--sandbox","read-only","--skip-git-repo-check","--output-last-message",str(output)]
+        if job.get("model"):
+            cmd.extend(["--model",job["model"]])
+        cmd.append("-")
+        proc=subprocess.run(cmd,input=provider_prompt(job).encode("utf-8"),cwd=folder,timeout=220,capture_output=True,creationflags=HIDDEN)
+        if proc.returncode or not output.is_file():
+            raise RuntimeError("Codex 未交回分镜，请检查 CLI 登录状态和额度。")
+        return output.read_text(encoding="utf-8")
+
+
+def direct_request(job,key,bot):
+    target=job["target"]
+    try:
+        if target=="google":
+            raw=google_text(job)
+        elif target=="codex":
+            raw=codex_text(job)
+        elif target=="doubao":
+            raw=ark_text(job,key,bot)
+        else:
+            raw=con.completion(target,provider_prompt(job),job.get("model",""))
+        raw=raw.strip()
+        raw = re.sub(r"^(\x60{3})(?:json)?\s*|\s*(\x60{3})$","",raw,flags=re.I)
+        s.deliver_shots(job["id"],target,json.loads(raw)["shots"])
+        with s.database() as db:
+            s.put(db,"receipt",{"id":target,"at":time.time(),"model":job.get("model","")})
+        return
+    except HTTPError as err:
+        note = f"{s.AGENTS[target]} 返回 HTTP {err.code}。请检查模型、授权和账户状态。"
+    except (TimeoutError,URLError,subprocess.TimeoutExpired):
+        note = "未收到完整回执。请先在执行端核对这次请求，避免重复提交。"
+    except RuntimeError as err:
+        note = str(err)
+    except (ValueError,KeyError,TypeError,IndexError,AttributeError):
+        note = "已收到回复，分镜格式或草稿版本未通过校验。原稿已保留。"
+    except Exception:
+        note = "接收任务时出现异常。请检查执行端任务状态。"
+    with s.database() as db:
+        pending = s.read(db,"job",job["id"])
+        pending.update({"status":"待核对","note":note})
+        s.put(db,"job",pending)
+
+
+def production_mode(target):
+    if target in con.APIS or target=="doubao":
+        return "direct"
+    return "direct" if target in models.CLI and shutil.which(models.CLI[target]) else "queue"
+
+
+def check_connection(target,mode):
+    s.enum(target,s.AGENTS,"Agent")
+    s.enum(mode,("queue","direct"),"委托方式")
+    if mode=="direct" and production_mode(target)!="direct":
+        raise ValueError("这个客户端通过项目 MCP 领取任务。")
+    if target in {"doubao",*con.APIS} and mode!="direct":
+        raise ValueError("这个 API 使用直接调用。")
+    if target in con.APIS and target not in con.PROFILES:
+        raise ValueError("请先在连接页接入这个 API。")
+    if mode=="queue" and target in CONFIG and not installed_config(target):
+        raise ValueError("请先在 Agent 连接页启用本项目接入。")
+    if target=="doubao" and not (ark["key"] and ark["bot"]):
+        raise ValueError("请先在 Agent 连接页配置方舟 Bot ID 和 API Key。")
+
+
+def start_film(data):
+    route=data.get("planner")
+    if route is not None:
+        if not isinstance(route,dict):
+            raise ValueError("请选择有效的分镜 Agent。")
+        target=s.enum(route.get("target"),s.AGENTS,"Agent")
+        mode=production_mode(target)
+        check_connection(target,mode)
+        if data.get("confirmed") is not True or (mode=="direct" and not route.get("model")):
+            raise ValueError("请在制作页选定模型，再使用该 Agent 制作小样。")
+        model=models.resolve(target,mode,route.get("model"),ark["bot"])
+        data={**data,"planner":{"target":target,"mode":mode,"model":model}}
+    return films.start(data,asr,dispatch)
+
+
+def dispatch(data,film_id=None):
+    target=data.get("target")
+    mode=data.get("mode","direct" if target=="doubao" else "queue")
+    check_connection(target,mode)
+    if mode=="direct" and data.get("kind")!="draft":
+        raise ValueError("此任务类型需要由 MCP 客户端领取。")
+    selected=models.resolve(target,mode,data.get("model"),ark["bot"])
+    with config_lock:
+        if mode=="direct" and data.get("confirmed") is not True:
+            raise ValueError("请确认发送本期台词给所选 Agent。")
+        job = s.queue(data.get("kind"),data.get("id"),target,mode,selected,film_id)
+        if job["kind"]=="ip":
+            (s.INBOX/job["id"]).mkdir(exist_ok=True)
+        if mode=="direct" and job["status"]=="提交中":
+            with s.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                job = s.read(db,"job",job["id"])
+                if not job.get("started"):
+                    job["started"]=time.time()
+                    s.put(db,"job",job)
+                    threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+    return s.public_job(job)
+
+
+def retry_job(data):
+    if data.get("confirmed") is not True:
+        raise ValueError("请先核对上次提交，再确认重新发送。")
+    with config_lock:
+        with s.database() as db:
+            previous=s.read(db,"job",data.get("id"))
+        if previous.get("mode")!="direct" or previous["status"]!="待核对":
+            raise ValueError("此任务当前无法重试，请刷新查看。")
+        check_connection(previous["target"],"direct")
+        if previous.get("model"):
+            models.resolve(previous["target"],"direct",previous["model"],ark["bot"])
+        with s.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job=s.read(db,"job",data.get("id"))
+            if job.get("mode")!="direct" or job["status"]!="待核对":
+                raise ValueError("此任务当前无法重试，请刷新查看。")
+            s.check_rev(s.read(db,job["kind"],job["key"]),job["rev"])
+            job.update({"status":"提交中","started":time.time(),"note":""})
+            s.put(db,"job",job)
+        threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+    return s.public_job(job)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "IPStudio/0.2"
+
+    def log_message(self, *args):
+        pass
+
+    def local_request(self, write=False):
+        host = f"127.0.0.1:{self.server.server_port}"
+        if self.headers.get("Host") != host:
+            self.send_error(403)
+            return False
+        if write and (self.headers.get("X-Studio-Request") != "1" or self.headers.get("Origin", "http://"+host) != "http://"+host):
+            self.send_error(403)
+            return False
+        return True
+
+    def send_json(self, value, status=200):
+        raw = s.packed(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type","application/json; charset=utf-8")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Length",str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def file(self, path, partial=False):
+        if not path.is_file():
+            self.send_error(404)
+            return
+        n = path.stat().st_size
+        start, end, status = 0, n-1, 200
+        header = self.headers.get("Range") if partial else None
+        if header:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)",header)
+            if m and m[1]:
+                start, end = int(m[1]), min(n-1,int(m[2])) if m[2] else n-1
+            elif m and m[2]:
+                start = max(0,n-int(m[2]))
+            else:
+                start = n
+            if start >= n or end < start:
+                self.send_response(416)
+                self.send_header("Content-Range",f"bytes */{n}")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type",mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Cache-Control","no-cache")
+        self.send_header("Content-Length",str(end-start+1))
+        if partial:
+            self.send_header("Accept-Ranges","bytes")
+        if status==206:
+            self.send_header("Content-Range",f"bytes {start}-{end}/{n}")
+        self.end_headers()
+        with path.open("rb") as f:
+            f.seek(start)
+            remaining = end-start+1
+            while remaining>0:
+                block=f.read(min(65536,remaining))
+                if not block:
+                    break
+                self.wfile.write(block)
+                remaining-=len(block)
+
+    def do_GET(self):
+        if not self.local_request():
+            return
+        path = urlsplit(self.path).path
+        try:
+            if path=="/api/state":
+                self.send_json(get_state())
+            elif path=="/api/models":
+                query=parse_qs(urlsplit(self.path).query)
+                target=s.enum(query.get("target",[""])[0],s.AGENTS,"Agent")
+                mode=query.get("mode",[production_mode(target)])[0]
+                check_connection(target,mode)
+                self.send_json(models.catalog(target,mode,ark["bot"],query.get("refresh")==["1"]))
+            elif path=="/api/health":
+                self.send_json({"app":"ip-agent-studio-v02","apiVersion":API_VERSION,"root":str(s.APP),"data":str(s.DATA)})
+            elif re.fullmatch(r"/api/film/[a-f0-9]{32}",path):
+                self.send_json(films.status(path.rsplit("/",1)[1]))
+            elif re.fullmatch(r"/films/[a-f0-9]{32}/(sample|full)\.mp4",path):
+                _,_,key,name=path.split("/")
+                record=films.status(key)
+                if not record.get(("sample" if name=="sample.mp4" else "full")+"Url"):
+                    self.send_error(404)
+                else:
+                    self.file(films.ROOT/key/name,True)
+            elif re.fullmatch(r"/api/draft/[a-f0-9]{32}",path):
+                with s.database() as db:
+                    self.send_json(s.read(db,"draft",path.rsplit("/",1)[1]))
+            elif re.fullmatch(r"/media/[a-f0-9]{32}\.[a-z0-9]{2,5}",path):
+                self.file(s.MEDIA / Path(path).name, True)
+            elif path=="/sample/paper.mp4":
+                self.file(SAMPLE,True)
+            elif path in ("/","/index.html","/style.css","/model-picker.js","/app.js") or re.fullmatch(r"/assets/[a-z-]+\.webp",path):
+                self.file(WEB / (path.lstrip("/") or "index.html"))
+            else:
+                self.send_error(404)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
+            pass
+        except ValueError as err:
+            self.send_json({"error":str(err)},400)
+
+    def upload(self, query, length):
+        kind = query.get("kind",[""])[0]
+        s.enum(kind, ["image","audio","video"], "素材类型")
+        name = s.string(query.get("name",[""])[0],"素材名",240)
+        ext = Path(name).suffix.lower()
+        if kind=="image":
+            if length>16_000_000:
+                raise ValueError("角色图片上限为 16 MB。")
+            return {"url":s.normalize_image(io.BytesIO(self.rfile.read(length)))}
+        allowed = [".wav",".mp3",".m4a",".ogg",".aac",".flac",".webm",".opus"] if kind=="audio" else [".mp4",".mov",".mkv",".webm",".m4v"]
+        if ext not in allowed or not 0<length<=100_000_000:
+            raise ValueError("请选择支持的音视频文件，最大 100 MB。")
+        key = s.uid()
+        dst = s.MEDIA/(key+ext)
+        try:
+            with dst.open("xb") as f:
+                left=length
+                while left:
+                    chunk=self.rfile.read(min(left,262144))
+                    if not chunk:
+                        raise ValueError("素材未传完，请重新选择。")
+                    f.write(chunk)
+                    left-=len(chunk)
+            cmd = ["ffprobe","-v","error","-protocol_whitelist","file,pipe","-show_entries","format=format_name,duration:stream=codec_type","-of","json",str(dst)]
+            res = subprocess.run(cmd,capture_output=True,timeout=18,creationflags=HIDDEN,check=True)
+            detail = json.loads(res.stdout)
+            fmt=detail.get("format",{}).get("format_name","").split(",")
+            ok_formats={"mov","mp4","m4a","3gp","3g2","mj2","mp3","wav","flac","ogg","aac","webm","matroska"}
+            types = {st.get("codec_type") for st in detail.get("streams",[])}
+            if not ok_formats.intersection(fmt) or "audio" not in types or (kind=="video" and "video" not in types):
+                raise ValueError("请使用带人声的音视频文件。")
+            media={"id":key,"kind":kind,"name":name,"file":dst.name,"duration":float(detail["format"]["duration"])}
+            with s.database() as db:
+                s.put(db,"media",media)
+            return media
+        except Exception:
+            dst.unlink(missing_ok=True)
+            raise
+
+    def do_POST(self):
+        if not self.local_request(write=True):
+            return
+        url = urlsplit(self.path)
+        try:
+            length = int(self.headers.get("Content-Length","0"))
+            if not 0<length<=100_000_000:
+                raise ValueError("请求大小超出范围。")
+            if url.path=="/api/upload":
+                result=self.upload(parse_qs(url.query),length)
+            else:
+                if length>600_000 or not self.headers.get("Content-Type","").startswith("application/json"):
+                    raise ValueError("请选择有效的表单请求。")
+                data=json.loads(self.rfile.read(length).decode())
+                if not isinstance(data,dict):
+                    raise ValueError("表单格式无效。")
+                actions = {"/api/ip":s.save_ip, "/api/draft":s.create_draft, "/api/shot":s.save_shots,
+                    "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
+                    "/api/film/start":start_film,"/api/film/approve":films.approve,
+                    "/api/film/retry":lambda d:films.retry(d,asr,dispatch),
+                    "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
+                    "/api/config":lambda d:install_config(d.get("target")), "/api/probe":lambda d:run_probe(),
+                    "/api/asr":lambda d:asr(d.get("id"))}
+                if url.path not in actions:
+                    self.send_error(404)
+                    return
+                result=actions[url.path](data)
+            self.send_json(result)
+        except ValueError as err:
+            self.send_json({"error":str(err)[:260]},400)
+        except (OSError,subprocess.SubprocessError,KeyError,TypeError,AttributeError):
+            self.send_json({"error":"未能完成这次操作。请检查素材格式或本机组件后重试。"},400)
+
+
+class StudioServer(ThreadingHTTPServer):
+    next_agent_check=0.0
+
+    def service_actions(self):
+        now=time.monotonic()
+        if now>=self.next_agent_check:
+            self.next_agent_check=now+1.0
+            try:
+                films.advance_agents()
+            except sqlite3.OperationalError:
+                # A client can hold the write lock briefly while delivering a plan.
+                pass
+
+
+def main(open_browser=False,port=0):
+    s.initialize()
+    marker=s.DATA/"preview.json"
+    previous_alive=False
+    if marker.is_file():
+        try:
+            old=json.loads(marker.read_text(encoding="utf-8"))
+            origin=old["url"]
+            if re.fullmatch(r"http://127\.0\.0\.1:\d+",origin):
+                with urlopen(origin+"/api/health",timeout=1) as r:
+                    info=json.load(r)
+                if info["root"]==str(s.APP) and info["data"]==str(s.DATA):
+                    if info.get("apiVersion")==API_VERSION:
+                        if open_browser:
+                            webbrowser.open(origin)
+                        return
+                    previous_alive=True
+        except (OSError,ValueError,KeyError):
+            pass
+    httpd=StudioServer(("127.0.0.1",port),Handler)
+    if not previous_alive:
+        films.recover()
+        with s.database() as db:
+            for job in s.rows(db,"job"):
+                if job["status"]=="提交中":
+                    job.update({"status":"待核对","note":"上次服务关闭前未收到完整回执，请先核对执行端。"})
+                    s.put(db,"job",job)
+    origin=f"http://127.0.0.1:{httpd.server_port}"
+    with s.database() as db:
+        s.put(db,"test",{"id":"studio-server","url":origin,"apiVersion":API_VERSION})
+    pending=marker.with_suffix("."+s.uid()+".tmp")
+    pending.write_text(s.packed({"url":origin,"pid":os.getpid()}),encoding="utf-8")
+    pending.replace(marker)
+    if open_browser:
+        webbrowser.open(origin)
+    httpd.serve_forever()
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--open",action="store_true")
+    parser.add_argument("--port",type=int,default=0)
+    args=parser.parse_args()
+    main(args.open,args.port)

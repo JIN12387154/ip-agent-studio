@@ -1,0 +1,2 @@
+-r requirements-mcp.txt
+opencc-python-reimplemented==0.1.7

@@ -1,0 +1,14 @@
+{
+  "name": "ip-agent-studio",
+  "version": "0.2.0",
+  "private": true,
+  "description": "不露脸 IP 创作台",
+  "author": "地球带货日记",
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "gsap": "3.15.0",
+    "hyperframes": "0.8.174"
+  }
+}

@@ -1,0 +1,373 @@
+"""Shared local records for the creation desk and its MCP clients."""
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+
+APP = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("IP_STUDIO_DATA", APP / ".local")).resolve()
+MEDIA = DATA / "media"
+INBOX = DATA / "角色交付"
+PY_MCP = APP / ".venv/Scripts/python.exe"
+if not PY_MCP.is_file():
+    PY_MCP = Path(sys.executable).with_name("python.exe")
+
+
+def runtime_path(name, default):
+    """A per-machine path can be set by environment or in the ignored local settings."""
+    settings = APP / ".local/runtime.json"
+    value = os.environ.get(name)
+    if not value and settings.is_file():
+        value = json.loads(settings.read_text(encoding="utf-8-sig")).get(name)
+    return Path(value or default).expanduser()
+
+
+paper_dirs = (APP / "optional/storybook-cartoon-3d", APP.parent / "storybook-cartoon-3d")
+PAPER_PACKAGE = runtime_path("IP_STUDIO_PAPER", next((p for p in paper_dirs if (p/"assets/web/paper3d.js").is_file()), paper_dirs[0]))
+PAPER_ENGINE = all((PAPER_PACKAGE / "assets/web" / f).is_file() for f in
+                   ("paper3d.js","mechanisms.js","direction.js","spring.js","fibers.svg"))
+
+TEMPLATES = [
+    {"id": "paper", "name": "立体纸艺剧场" if PAPER_ENGINE else "纸艺图卡",
+     "description": "用纸艺装置把一个概念演给观众看。" if PAPER_ENGINE else "用纸色卡片呈现要点。参考样片展示可选的立体纸艺扩展。", "kind": "13 秒实片节选"},
+    {"id": "editorial", "name": "现代图文", "description": "留白、重点词和按顺序展开的步骤。", "kind": "代码动画"},
+    {"id": "poster", "name": "活力海报", "description": "放大关键一句，用色块带动节奏。", "kind": "代码动画"},
+]
+SLOTS = {"front": "正面母图", "threequarter": "四分之三侧面", "side": "侧面", "back": "背面"}
+AGENTS = {"google": "Google Antigravity", "workbuddy": "WorkBuddy", "doubao": "豆包 · 方舟智能体", "other": "其他 MCP 客户端"}
+AGENTS.update({"codex":"OpenAI Codex","claude":"Claude Code","gemini":"Gemini CLI","cursor":"Cursor","copilot":"GitHub Copilot",
+               "openai":"OpenAI API","deepseek":"DeepSeek API","qwen":"通义千问 API","localapi":"本地模型 API","customapi":"自定义兼容 API"})
+MOTIONS = ["enter","focus","compare","recap"]
+SAMPLE_TEXT = "为什么竖屏素材导出后，两边会有黑边？先打开项目设置，看画布是不是横屏。把画布改成九比十六，再检查画面边缘。"
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def packed(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def string(value, name, limit=140, optional=False):
+    if not isinstance(value, str) or (not optional and not value.strip()) or len(value) > limit:
+        raise ValueError(f"请检查{name}，最多 {limit} 字。")
+    return value.strip()
+
+
+def enum(value, choices, label):
+    if value not in choices:
+        raise ValueError(f"{label}无效。")
+    return value
+
+
+@contextmanager
+def database():
+    DATA.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DATA / "studio.sqlite3", timeout=8)
+    db.row_factory = sqlite3.Row
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def initialize():
+    MEDIA.mkdir(parents=True, exist_ok=True)
+    INBOX.mkdir(parents=True, exist_ok=True)
+    with database() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, body TEXT NOT NULL, updated REAL, PRIMARY KEY (kind,id))")
+        db.execute("CREATE INDEX IF NOT EXISTS by_kind_updated ON records(kind,updated DESC)")
+        sample = {"id": "xiaojing", "name": "小镜", "bio": "帮第一次剪视频的人解决一个具体问题。", "tone": "亲切、直截了当",
+                  "look": "圆框眼镜、短黑发、米白上衣，讲重点时用右手指向画面。", "views": {"front": "/assets/host.webp"}, "rev": 1}
+        db.execute("INSERT OR IGNORE INTO records VALUES ('ip',?,?,?)", (sample["id"], packed(sample), 0))
+
+
+def read(db, kind, key):
+    row = db.execute("SELECT body FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
+    if row is None:
+        raise ValueError("找不到这条记录，请刷新后重试。")
+    return json.loads(row[0])
+
+
+def rows(db, kind):
+    return [json.loads(r[0]) for r in db.execute("SELECT body FROM records WHERE kind=? ORDER BY updated DESC", (kind,))]
+
+
+def put(db, kind, data):
+    db.execute("INSERT INTO records VALUES (?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,updated=excluded.updated",
+               (kind, data["id"], packed(data), time.time()))
+    return data
+
+
+def check_rev(record, rev):
+    if record["rev"] != rev:
+        raise ValueError("此版本已更新。请刷新查看最新内容，再保存修改。")
+
+
+def check_view(value):
+    if value == "/assets/host.webp":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"/media/[a-f0-9]{32}\.webp", value):
+        raise ValueError("请先选择本机图片。")
+    if not (MEDIA / Path(value).name).is_file():
+        raise ValueError("角色图片未找到。")
+    return value
+
+
+def save_ip(data):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        key = data.get("id")
+        old = read(db, "ip", key) if key else None
+        if old:
+            check_rev(old, data.get("rev"))
+        views = {enum(k, SLOTS, "视角"): check_view(v) for k, v in data.get("views", {}).items()}
+        new = {"id": key or uid(), "name": string(data.get("name"), "角色名", 28),
+            "bio": string(data.get("bio", ""), "栏目受众与定位", 220, True), "tone": string(data.get("tone", ""), "说话方式", 90, True),
+            "look": string(data.get("look", ""), "外观描述", 400, True), "views": views, "rev": old["rev"] if old else 1}
+        if new == old:
+            return old
+        if old:
+            new["rev"] += 1
+        return put(db, "ip", new)
+
+
+def estimated_shots(text):
+    # Preserve every sentence. Split on actual punctuation, including shorter spoken fragments.
+    chunks = [s.strip() for s in re.findall(r'[^。！？!?\n]+[。！？!?]*|[。！？!?]+', text) if s.strip()]
+    spans = []
+    for chunk in chunks:
+        spans.extend(chunk[i:i+115] for i in range(0, len(chunk), 115))
+    result, at = [], 0.0
+    for chunk in spans:
+        end = round(at + max(1.6, len(chunk) / 4.5), 2)
+        result.append({"text": chunk, "start": at, "end": end})
+        at = end
+    return result
+
+
+def srt_clock(stamp):
+    h, m, s, ms = re.split(r"[:,.]", stamp)
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000
+
+
+def read_srt(source):
+    text = (source / "captions.generated.srt").read_text(encoding="utf-8-sig")
+    segments = []
+    for block in re.split(r"\r?\n\s*\r?\n", text.strip()):
+        lines = block.splitlines()
+        if len(lines) < 3:
+            continue
+        start, end = [srt_clock(x.strip()) for x in lines[1].split("-->")]
+        segments.append({"start": start, "end": end, "text": "".join(lines[2:]).strip()})
+    return segments
+
+
+def create_draft(data):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        ip = read(db, "ip", data.get("ip"))
+        template = enum(data.get("template"), [t["id"] for t in TEMPLATES], "模板")
+        aspect = enum(data.get("aspect", "9:16"), ["9:16", "16:9"], "画幅")
+        source = enum(data.get("source", "text"), ["text", "audio", "video"], "素材类型")
+        media = None
+        if source == "text":
+            transcript = string(data.get("text"), "口播稿", 5000)
+            cues = estimated_shots(transcript)
+        else:
+            media = read(db, "media", data.get("media"))
+            if media["kind"] != source:
+                raise ValueError("素材类型不匹配。")
+            if not (MEDIA / media["id"] / "captions.generated.srt").is_file():
+                raise ValueError("请先完成本机转写。")
+            cues = read_srt(MEDIA / media["id"])
+        if not cues:
+            raise ValueError("没有可用的台词，请检查素材。")
+        roles = ["主持人提问", "图解展开", "指向重点", "收束观点"]
+        for i, cue in enumerate(cues):
+            role = roles[-1] if len(cues) > 1 and i == len(cues)-1 else roles[min(i, 2)]
+            motion = "compare" if re.search("对比|对照|黑边|分别",cue["text"]) else ("enter" if i==0 else ("recap" if i==len(cues)-1 else "focus"))
+            cue.update({"action": role, "motion":motion, "side": "left" if i % 2 == 0 else "right"})
+        series = data.get("series") or ""
+        if series:
+            read(db, "series", series)
+        draft = {"id": uid(), "ip": ip["id"], "host": ip, "title": string(data.get("title"), "作品标题", 90),
+                 "template": template, "aspect": aspect, "source": source, "media": media, "shots": cues,
+                 "series": series, "rev": 1, "updated": time.time(), "by": "本地分镜", "timed": source != "text"}
+        return put(db, "draft", draft)
+
+
+def save_shots(data):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        draft = read(db, "draft", data.get("id"))
+        check_rev(draft, data.get("rev"))
+        index = data.get("index")
+        if type(index) is not int or not 0 <= index < len(draft["shots"]):
+            raise ValueError("镜头编号无效。")
+        shot = draft["shots"][index]
+        shot["text"] = string(data.get("text"), "字幕", 500)
+        shot["action"] = string(data.get("action"), "镜头动作", 220)
+        shot["side"] = enum(data.get("side"), ["left", "right", "off"], "主持人位置")
+        shot["motion"] = enum(data.get("motion",shot.get("motion","enter")),MOTIONS,"预演动作")
+        draft.update({"rev": draft["rev"]+1, "updated": time.time(), "by": "手动修订"})
+        return put(db, "draft", draft)
+
+
+def make_series(data):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        d = read(db, "draft", data.get("draft"))
+        name = string(data.get("name"), "栏目名", 45)
+        series = put(db, "series", {"id": uid(), "name": name, "ip": d["ip"], "aspect": d["aspect"], "template": d["template"]})
+        d.update({"series": series["id"], "updated": time.time()})
+        put(db, "draft", d)
+        return series
+
+
+def queue(kind, key, target, mode="queue", model="", film_id=None):
+    enum(target, AGENTS, "Agent")
+    enum(kind, ["draft","ip"], "任务类型")
+    if kind == "ip" and target in {"doubao","openai","deepseek","qwen","localapi","customapi"}:
+        raise ValueError("这个 API 支持文字分镜。角色出图请选择支持交付图片的客户端。")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        item = read(db, kind, key)
+        for job in rows(db, "job"):
+            same_assignment = (job["kind"] == kind and job["key"] == key and job["rev"] == item["rev"]
+                               and job["target"] == target and job.get("mode","queue") == mode
+                               and job.get("model","") == model and job.get("filmId") == film_id)
+            if same_assignment and job["status"] in ("待领取","提交中","已交回","待核对"):
+                return job
+        task = put(db, "job", {"id": uid(), "kind": kind, "key": key, "rev": item["rev"], "target": target, "model":model, "filmId":film_id,
+            "title": item.get("title") or item["name"], "mode":mode, "status": "提交中" if mode=="direct" else "待领取",
+            "created": time.time(), "note": "", "snapshot": item})
+        if film_id:
+            film=read(db,"film",film_id)
+            check_rev(item,film["rev"])
+            if film["draft"]!=key:
+                raise ValueError("本期委托与草稿不匹配。")
+            phase="等待 "+AGENTS[target]+(" 交回分镜" if mode=="direct" else " 在客户端领取并交回分镜")
+            film.update(assignment=task["id"],planPending=True,phase=phase,updated=time.time())
+            put(db,"film",film)
+        return task
+
+
+def public_job(job):
+    return {k:v for k,v in job.items() if k != "snapshot"}
+
+
+def brief(job):
+    item = job["snapshot"]
+    model_note = (" 用户指定模型 "+job["model"]+"，请在客户端选择该型号，交回时填写 model_used。"
+                  if job.get("mode")=="queue" and job.get("model") else "")
+    if job["kind"] == "ip":
+        return {"task": public_job(job), "name": item["name"], "description": item["look"], "persona": item["bio"],
+                "masterImage": str((APP / "web/assets/host.webp") if item["views"].get("front") == "/assets/host.webp" else (MEDIA / Path(item["views"]["front"]).name)) if item["views"].get("front") else None,
+                "deliverTo": str(INBOX / job["id"]), "requestedViews": SLOTS,
+                "instruction":"按外观描述及已有母图制作角色设定。将四份实际图片保存到 deliverTo，调用 deliver_character 交回文件名。"+model_note}
+    return {"task": public_job(job), "role": item["host"]["name"], "persona": item["host"]["bio"],
+            "template": item["template"], "aspect": item["aspect"],
+            "shots": [{"index":i, "text":s["text"], "start":s["start"], "end":s["end"]} for i,s in enumerate(item["shots"])],
+            "instruction":"逐镜返回画面动作、预演动效和角色站位。保持原句、顺序、时间。motion 选 enter、focus、compare、recap，side 选 left、right、off。"+model_note}
+
+
+def matching_job(db, key, target, kind=None):
+    job = read(db, "job", key)
+    if job["target"] != target or (kind and kind != job["kind"]):
+        raise ValueError("这项任务不属于当前接入端或类型不匹配。")
+    return job
+
+
+def reported_model(job, value):
+    model_used=string(value,"客户端回报模型",180,True)
+    if job.get("mode")=="queue" and job.get("model") and model_used!=job["model"]:
+        raise ValueError("这项委托指定了 "+job["model"]+"。请用该模型完成，并在 model_used 中回报型号。")
+    return model_used
+
+
+def finish_job(db, job, item, model_used):
+    item["rev"] += 1
+    if job["kind"] == "draft":
+        item.update({"by": AGENTS[job["target"]], "updated": time.time(),
+                     "planner":{"target":job["target"],"model":job.get("model",""),"mode":job.get("mode","queue")}})
+        if model_used:
+            item["planner"]["reportedModel"]=model_used
+    if model_used:
+        job["reportedModel"]=model_used
+    put(db, job["kind"], item)
+    job.update({"status": "已交回", "note": f"已保存到版本 {item['rev']}"})
+    put(db, "job", job)
+    if job.get("filmId"):
+        film=read(db,"film",job["filmId"])
+        if film.get("assignment")==job["id"] and film.get("planPending"):
+            film.update(snapshot=item,rev=item["rev"],planner=item["planner"],planComplete=True,updated=time.time())
+            put(db,"film",film)
+    return public_job(job)
+
+
+def deliver_shots(key, target, changes, model_used=""):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = matching_job(db, key, target, "draft")
+        if job["status"] == "已交回":
+            return public_job(job)
+        if job["status"] not in ("待领取", "提交中"):
+            raise ValueError("任务已结束。")
+        model_used=reported_model(job,model_used)
+        draft = read(db, "draft", job["key"])
+        check_rev(draft, job["rev"])
+        if not isinstance(changes,list) or len(changes) != len(draft["shots"]):
+            raise ValueError("交回的镜头数量不匹配。")
+        for i, change in enumerate(changes):
+            if not isinstance(change,dict) or change.get("index") != i:
+                raise ValueError("镜头序号须从 0 连续递增。")
+            draft["shots"][i].update({"action": string(change.get("action"), "镜头动作", 220),
+                "motion":enum(change.get("motion",draft["shots"][i].get("motion","enter")),MOTIONS,"预演动作"),
+                "side": enum(change.get("side"), ["left","right","off"], "主持人位置")})
+        return finish_job(db, job, draft, model_used)
+
+
+def normalize_image(source):
+    from PIL import Image, ImageOps
+    from io import BytesIO
+    with Image.open(source) as raw:
+        if raw.width * raw.height > 32_000_000:
+            raise ValueError("图片过大，请用 3200 像素以内的角色图。")
+        im = ImageOps.exif_transpose(raw).convert("RGBA")
+        im.thumbnail((1400,1400), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, "WEBP", quality=92)
+    name = uid()+".webp"
+    (MEDIA / name).write_bytes(buf.getvalue())
+    return "/media/"+name
+
+
+def deliver_character(key, target, files, model_used=""):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = matching_job(db, key, target, "ip")
+        if job["status"] == "已交回":
+            return public_job(job)
+        model_used=reported_model(job,model_used)
+        ip = read(db,"ip",job["key"])
+        check_rev(ip,job["rev"])
+        if not isinstance(files,dict) or set(files) != set(SLOTS):
+            raise ValueError("请按四个视角交付图片。")
+        paths = {}
+        for slot, name in files.items():
+            root = (INBOX / job["id"]).resolve()
+            path = (root / string(name,"文件名",120)).resolve()
+            if path.parent != root or not path.is_file() or path.suffix.lower() not in {".jpg",".jpeg",".png",".webp"} or path.stat().st_size > 16_000_000:
+                raise ValueError("请将每张图片放进本次任务的交付目录。")
+            paths[slot] = path
+        ip["views"] = {k:normalize_image(v) for k,v in paths.items()}
+        return finish_job(db,job,ip,model_used)
