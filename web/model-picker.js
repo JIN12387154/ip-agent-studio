@@ -12,7 +12,7 @@ function modelPreference(key, value) {
 
 function hasPlanner(target) {
   const a = state.agents[target];
-  return Boolean(a?.configured || (a?.detected && a.planMode === "direct" && clientOrder.includes(target)));
+  return Boolean(a?.planMode === "direct" && (a.configured || (a.detected && clientOrder.includes(target))));
 }
 
 function defaultPlanner() {
@@ -30,11 +30,11 @@ function buildPlannerFields() {
   const targets = [...clientOrder, ...apiOrder].filter(hasPlanner);
   return `<div class="planner-fields">
     <div class="pair">
-      <label>编导模型来源<select id="build-planner">${targets.map(k => option(k,providers[k].full,build.plannerTarget)).join("")}${option("local",build.demo ? "本机模板演示" : "选择已连接的 Agent",build.plannerTarget)}</select></label>
+      <label>自动编导来源<select id="build-planner">${targets.map(k => option(k,providers[k].full,build.plannerTarget)).join("")}${(build.demo || !targets.length) ? option("local",build.demo ? "本机模板演示" : "请先连接可自动执行的模型",build.plannerTarget) : ""}</select></label>
       <div id="build-model-box" aria-live="polite"></div>
     </div>
     <div class="small" id="build-model-help"></div>
-    ${build.source==="video" && (state.agents[build.plannerTarget]?.planMode==="queue" || build.plannerTarget==="codex" || apiPresets[build.plannerTarget]) ? `<label class="share-frames"><input id="share-frames" type="checkbox" ${build.shareFrames?"checked":""}> 同时把原视频关键帧交给模型参考</label>` : ""}
+    ${build.source==="video" && (build.plannerTarget==="codex" || apiPresets[build.plannerTarget]) ? `<label class="share-frames"><input id="share-frames" type="checkbox" ${build.shareFrames?"checked":""}> 同时把原视频关键帧交给模型参考</label>` : ""}
   </div>`;
 }
 
@@ -98,7 +98,7 @@ async function loadModelField(scope, target, mode, refresh = false) {
       const selected = saved ? clientModelValue : "";
       options = option("", "跟随客户端当前模型", selected) + option(clientModelValue, "指定客户端模型…", selected);
       extra = `<input id="${scope}-model-id" aria-label="指定客户端模型标识" maxlength="180" placeholder="填写客户端显示的准确型号" value="${esc(saved)}" ${saved ? "" : "hidden"}>`;
-      help.textContent = scope === "character" ? "在客户端领取任务，生成的图片会自动进入角色素材。" : scope === "build" ? "在客户端里选择型号并领取委托。镜头安排交回后会自动制作小样。" : "在客户端里选择型号并领取委托，交回时可以回报实际型号。";
+      help.textContent = scope === "character" ? "在客户端领取任务，生成的图片会自动进入角色素材。" : "在客户端里选择型号并领取委托，交回时可以回报实际型号。";
     } else {
       const selected = saved || result.default;
       const found = result.models.some(m => m.id === selected);

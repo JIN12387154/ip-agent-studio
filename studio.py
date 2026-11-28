@@ -324,6 +324,10 @@ def queue(kind, key, target, mode="queue", model="", film_id=None, directed=Fals
                 raise ValueError("本期委托与草稿不匹配。")
             phase="等待 "+AGENTS[target]+(" 交回分镜" if mode=="direct" else " 在客户端领取并交回分镜")
             film.update(assignment=task["id"],planPending=True,phase=phase,updated=time.time())
+            if mode=="direct":
+                film["planner"]={"target":target,"mode":mode,"model":model}
+                if share_frames:
+                    film["planner"]["shareFrames"]=True
             put(db,"film",film)
         return task
 
@@ -461,6 +465,8 @@ def deliver_outline(key,target,outline,model_used="",attempt=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         job=matching_job(db,key,target,"draft")
+        if job.get("mode")=="direct" and attempt is None:
+            raise ValueError("这项委托已由工作台自动执行。")
         if job.get("workflow")!="director-v1" or (attempt is not None and job.get("started")!=attempt):
             raise ValueError("这项委托未等待本次全片拆解。")
         reported_model(job,model_used)
@@ -516,6 +522,8 @@ def deliver_shots(key, target, changes, model_used="", attempt=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         job = matching_job(db, key, target, "draft")
+        if job.get("mode")=="direct" and attempt is None:
+            raise ValueError("这项委托已由工作台自动执行。")
         if attempt is not None and job.get("started") != attempt:
             raise ValueError("这次调用已结束。")
         if job.get("workflow")=="director-v1":

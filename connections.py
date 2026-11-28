@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import threading
@@ -24,6 +25,49 @@ CLIENTS = {
 APIS={"openai":"OpenAI API","deepseek":"DeepSeek API","qwen":"通义千问 API","localapi":"本地模型 API","customapi":"自定义兼容 API"}
 LOCK=threading.RLock()
 PROFILES={}
+DIRECT_CLI = {"codex":"codex", "google":"agy"}
+
+
+def cli_executable(target):
+    """Locate the native CLI even when Explorer starts the workbench with a shorter PATH."""
+    name=DIRECT_CLI.get(target)
+    if not name:
+        return None
+    override=s.runtime_path("IP_STUDIO_"+name.upper(), "")
+    if override!=Path("."):
+        return str(override) if override.is_absolute() and override.is_file() else None
+    native=name+".exe" if os.name=="nt" else name
+    if target=="codex" and (runtime:=os.getenv("CODEX_APP_RUNTIME_CLI_PATH")):
+        runtime=Path(runtime)
+        if runtime.is_absolute() and runtime.name.lower()==native and runtime.is_file():
+            return str(runtime)
+    if found:=shutil.which(native):
+        return found
+    if os.name!="nt":
+        return None
+    local=Path(os.environ.get("LOCALAPPDATA") or Path.home()/"AppData/Local")
+    if target=="google":
+        candidates=[local/"agy/bin/agy.exe",Path.home()/"bin/agy.exe"]
+    else:
+        desktop=local/"OpenAI/Codex/bin"
+        candidates=[desktop/native]
+        # Updates may leave more than one versioned directory; a helper-only one has no CLI.
+        versions=[]
+        for path in desktop.glob("*/codex.exe"):
+            try:
+                versions.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+        candidates.extend(path for _,path in sorted(versions,reverse=True))
+        npm=Path(os.environ.get("APPDATA") or Path.home()/"AppData/Roaming")/"npm/node_modules/@openai/codex"
+        architecture=platform.machine().lower()
+        arches={"amd64":("x64","x86_64"), "x86_64":("x64","x86_64"), "arm64":("arm64","aarch64"), "aarch64":("arm64","aarch64")}
+        if architecture in arches:
+            suffix,triple=arches[architecture]
+            vendor=f"vendor/{triple}-pc-windows-msvc"
+            vendor_roots=[npm/f"node_modules/@openai/codex-win32-{suffix}"/vendor, npm/vendor]
+            candidates.extend(root/part/native for root in vendor_roots for part in ("bin","codex"))
+    return next((str(path) for path in candidates if path.is_file()),None)
 
 
 def client_entry(target):
@@ -92,6 +136,8 @@ def install(root,target):
 
 
 def detected(target):
+    if target in DIRECT_CLI and cli_executable(target):
+        return True
     extra={"workbuddy":[Path(os.environ.get("LOCALAPPDATA",Path.home()))/"Programs/WorkBuddy/WorkBuddy.exe",
                         s.runtime_path("IP_STUDIO_WORKBUDDY",s.APP/".tools/WorkBuddy.exe")],
            "claude":[Path.home()/".local/bin/claude.exe"]}

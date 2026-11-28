@@ -1137,7 +1137,7 @@ function reviewView() {
   }
   if (f.planPending) {
     if (f.current && f.progress.canRetryAgent) primaryControls += act("retry-modal", "重试未完成的委托", "btn primary", f.assignment, "refresh");
-    if (f.state === "awaiting_agent") primaryControls += act("task-handoff", "查看领取指令", "btn primary", f.assignment);
+    if (f.current && f.progress.canChoosePlanner) primaryControls += act("resume-auto", "选择自动执行模型", "btn primary", "", "plug");
     secondaryControls += link("agents", "查看模型委托", "btn");
     if (f.assignment && !f.planComplete) secondaryControls += act("cancel-task","取消委托","textlink",f.assignment);
   }
@@ -1183,7 +1183,8 @@ function watchFilm(key, turn) {
     try {
       const next = await api("/api/film/" + key, undefined, {signal: AbortSignal.timeout(8000)});
       if (turn !== routeTurn) return;
-      const changed = ["state","current","assignment","planComplete","planPending","sampleUrl","fullUrl"].some(k => film[k] !== next[k]);
+      const changed = ["state","current","assignment","planComplete","planPending","sampleUrl","fullUrl"].some(k => film[k] !== next[k])
+        || film.progress?.canChoosePlanner !== next.progress?.canChoosePlanner;
       if (next.state !== film.state && (next.state==="needs_attention" || next.state.endsWith("_failed"))) {
         note("制作已停止 · " + (next.progress.detail || next.progress.title));
       }
@@ -1202,16 +1203,22 @@ function watchFilm(key, turn) {
 // 委托弹窗与路由渲染
 // ==========================================================================
 
-function assignDialog(key, makeFilm=false) {
-  modal(makeFilm ? "选择模型并制作小样" : "委托 Agent 编导全片",
+function assignDialog(key, makeFilm=false, resume=false) {
+  const targets=makeFilm ? [...clientOrder,...apiOrder].filter(hasPlanner) : Object.keys(providers);
+  if (!targets.length) {
+    modal("连接自动编导模型",`<div class="stack"><p>可以使用本机 Codex、Antigravity 或已接入的模型 API 自动制作小样。</p>${link("agents","打开 Agent 与 API","btn primary")}</div>`);
+    return;
+  }
+  const preferred=resume && hasPlanner(film.planner?.target) ? film.planner.target : defaultPlanner();
+  modal(resume ? "继续制作这版小样" : makeFilm ? "选择模型并制作小样" : "委托 Agent 编导全片",
     `<div class="stack">
-      <p class="small">模型先拆解整期素材，再按所选风格分批编导。每批通过校验后会保存。</p>
-      <label class="field">执行端<select id="assign-target">${Object.keys(providers)
-        .map(k => option(k, providers[k].full, defaultPlanner())).join("")}</select></label>
-      <label class="field" id="mode-row">委托方式<select id="assign-mode"><option value="direct">立即调用 CLI</option><option value="queue">在客户端通过 MCP 领取</option></select></label>
+      <p class="small">${resume?"沿用这期已经整理好的素材和转写，选好模型即可继续。":"模型先拆解整期素材，再按所选风格分批编导。每批通过校验后会保存。"}</p>
+      <label class="field">执行端<select id="assign-target">${targets
+        .map(k => option(k, providers[k].full, preferred)).join("")}</select></label>
+      ${makeFilm?"":`<label class="field" id="mode-row">委托方式<select id="assign-mode"><option value="direct">立即调用 CLI</option><option value="queue">在客户端通过 MCP 领取</option></select></label>`}
       <div id="assign-model-box" aria-live="polite"></div><div id="assign-model-help" class="small"></div>
       <div id="assign-info" class="notice"></div>
-      <div class="actions">${act("send-task", "", "btn primary", (makeFilm?"proof/":"draft/") + key)}${act("close", "取消", "btn")}</div>
+      <div class="actions">${act("send-task", "", "btn primary", (resume?"resume/":makeFilm?"proof/":"draft/") + key)}${act("close", "取消", "btn")}</div>
     </div>`);
   assignInfo();
 }
@@ -1219,19 +1226,21 @@ function assignDialog(key, makeFilm=false) {
 function assignInfo() {
   const k = $("assign-target").value, b = dialog.querySelector('[data-act="send-task"]');
   const googleText = (k === "google" || k === "codex");
-  $("mode-row").hidden = !googleText;
-  const mode = k === "doubao" || apiPresets[k] ? "direct" : googleText ? $("assign-mode").value : "queue";
+  const makeFilm=!$("mode-row");
+  if (!makeFilm) $("mode-row").hidden = !googleText;
+  const mode = makeFilm || k === "doubao" || apiPresets[k] ? "direct" : googleText ? $("assign-mode").value : "queue";
   loadModelField("assign", k, mode);
   if (k === "doubao" || apiPresets[k]) {
     $("assign-info").textContent = "将把本期台词发给所选接口，按你的账户规则计费。音视频原文件保留在本机。";
     b.textContent = "发送到 " + providers[k].name;
-  } else if (googleText && $("assign-mode").value === "direct") {
+  } else if (googleText && mode === "direct") {
     $("assign-info").textContent = "通过本机 CLI 提交本期文字，使用当前 " + providers[k].name + " 账户额度。";
     b.textContent = "发送到 " + providers[k].name;
   } else {
     $("assign-info").textContent = "任务先保存到本机。在 " + providers[k].full + " 中说「领取 IP 创作台任务并交回」，客户端才会读取这项委托。";
     b.textContent = "放入该 Agent 的任务队列";
   }
+  if (makeFilm) b.textContent="自动编导并制作小样";
 }
 
 async function render() {
@@ -1540,13 +1549,18 @@ async function action(name, value, el) {
     note("已保存这一镜 · v" + draft.rev); return;
   }
   if (name === "assign") { stop(); playLabel(); assignDialog(draft.id); return; }
+  if (name === "resume-auto") { assignDialog(film.id,true,true); return; }
   if (name === "send-task") {
     const [kind, id] = value.split("/"), target = $("assign-target").value;
-    const mode = target === "doubao" || apiPresets[target] ? "direct" : (target === "google" || target === "codex") ? $("assign-mode").value : "queue";
+    const mode = kind !== "draft" || target === "doubao" || apiPresets[target] ? "direct" : (target === "google" || target === "codex") ? $("assign-mode").value : "queue";
     if (target !== "other" && !(["google", "codex"].includes(target) && mode === "direct") && !state.agents[target]?.configured) {
       providerDialog(target); note("先完成这个执行端的接入，再回来委托"); return;
     }
     const planner = readPlanner("assign");
+    if (kind==="resume") {
+      await api("/api/film/auto-plan",{id,rev:film.rev,planner,confirmed:true});
+      await refresh();await render();return;
+    }
     if (kind==="proof") {
       const d=await api("/api/draft/"+id);
       const j=await api("/api/film/start",{draft:id,rev:d.rev,planner,confirmed:true,request:crypto.randomUUID()});
@@ -1700,7 +1714,7 @@ document.addEventListener("toggle",e=>{
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 9) {
+    if ((state.apiVersion || 0) < 10) {
       const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
       if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
         location.replace(upgraded + location.search + location.hash);

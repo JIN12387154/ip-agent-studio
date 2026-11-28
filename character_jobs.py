@@ -7,12 +7,13 @@ import threading
 import time
 
 from PIL import Image
+import connections as con
 import model_catalog
 import studio as s
 
 
 def available(target):
-    return target in model_catalog.CLI and bool(shutil.which(model_catalog.CLI[target]))
+    return bool(con.cli_executable(target))
 
 
 def set_issue(job, message):
@@ -99,7 +100,7 @@ def run_cli(job, folder):
              f"将生成的实际图片保存到当前目录的指定文件。如果工具只输出一张图，请用{grid}依次排好所需角度，"
              "保存为 turnaround.png，每格一个完整角色，无标题、文字或分割线。每个角度都要重新绘制。"
              "只操作这个工作目录。若出图能力不可用，说明失败；不要交付空图或重复母图。")
-    exe=shutil.which(model_catalog.CLI[job["target"]])
+    exe=con.cli_executable(job["target"])
     if not exe:
         raise ValueError("客户端命令行不可用，请检查接入设置。")
     model=["--model",job["model"]] if job.get("model") else []

@@ -42,8 +42,9 @@ function taskState(job) {
 function jobButtons(job) {
   const button=(name,label,cls="textlink")=>act(name,label,cls,job.id);
   const actions=[];
-  if (job.status==="待领取") actions.push(button("claim-task","领取任务","btn sm"));
-  if (job.status==="已领取" && job.claimedVia!=="cli") actions.push(button("task-handoff","领取指令"));
+  if (job.filmId && (job.status==="待领取" || job.status==="已领取")) actions.push(link("film/"+job.filmId,"查看制作进度","btn sm"));
+  if (!job.filmId && job.status==="待领取") actions.push(button("claim-task","领取任务","btn sm"));
+  if (!job.filmId && job.status==="已领取" && job.claimedVia!=="cli") actions.push(button("task-handoff","领取指令"));
   if (job.status==="待核对" && job.claimedVia==="cli") {
     actions.push(button("retry-character","重试制作"),button("client-character","交给客户端"));
   } else if (job.status==="待核对" && job.mode==="direct") {

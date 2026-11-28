@@ -32,7 +32,7 @@ import director
 import video_survey
 
 WEB = s.APP / "web"
-API_VERSION = 9
+API_VERSION = 10
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -186,13 +186,15 @@ def follow_agent(job, command, folder, data):
 
 
 def google_text(job):
-    agent = shutil.which("agy")
+    agent = con.cli_executable("google")
     if not agent:
         raise ValueError("Antigravity CLI 未找到。")
     event={"event":"user","message":{"content":provider_prompt(job)}}
     with tempfile.TemporaryDirectory(prefix="ip-storyboard-") as folder:
-        cmd=[agent,"--input-format","stream-json","--output-format","stream-json","--model",job.get("model") or models.GOOGLE_DEFAULT,
+        cmd=[agent,"--input-format","stream-json","--output-format","stream-json",
              "--mode","plan","--sandbox","--disable-slash-commands","--print-timeout","1800s"]
+        if job.get("model"):
+            cmd.extend(["--model",job["model"]])
         code,outcome=follow_agent(job,cmd,folder,(s.packed(event)+"\n").encode("utf-8"))
         if code==0 and isinstance(outcome,dict) and outcome.get("status")=="SUCCESS":
             return outcome["response"]
@@ -200,7 +202,7 @@ def google_text(job):
 
 
 def codex_text(job):
-    exe=shutil.which("codex.exe")
+    exe=con.cli_executable("codex")
     if not exe:
         raise ValueError("请先安装可执行的本机 Codex CLI，或使用 Codex 项目 MCP。")
     with tempfile.TemporaryDirectory(prefix="ip-codex-") as folder:
@@ -355,7 +357,7 @@ def direct_request(job,key,bot):
 def production_mode(target):
     if target in con.APIS or target=="doubao":
         return "direct"
-    return "direct" if target in models.CLI and shutil.which(models.CLI[target]) else "queue"
+    return "direct" if target in models.CLI and con.cli_executable(target) else "queue"
 
 
 def check_connection(target,mode):
@@ -373,21 +375,26 @@ def check_connection(target,mode):
         raise ValueError("请先在 Agent 连接页配置方舟 Bot ID 和 API Key。")
 
 
+def automatic_planner(route):
+    if not isinstance(route,dict):
+        raise ValueError("请选择有效的自动编导模型。")
+    target=s.enum(route.get("target"),s.AGENTS,"Agent")
+    if production_mode(target)!="direct":
+        raise ValueError(f"{s.AGENTS[target]} 当前没有可自动调用的编导入口。请连接自动执行端，或选择支持直连的模型。")
+    check_connection(target,"direct")
+    # Empty CLI model means the user's own default. Never substitute the first catalog entry.
+    model="" if target in models.CLI and not route.get("model") else models.resolve(target,"direct",route.get("model"),ark["bot"])
+    planner={"target":target,"mode":"direct","model":model}
+    if route.get("shareFrames") is True and (target=="codex" or target in con.APIS):
+        planner["shareFrames"]=True
+    return planner
+
+
 def start_film(data):
-    route=data.get("planner")
-    if route is not None:
-        if not isinstance(route,dict):
-            raise ValueError("请选择有效的分镜 Agent。")
-        target=s.enum(route.get("target"),s.AGENTS,"Agent")
-        mode=route.get("mode") or production_mode(target)
-        check_connection(target,mode)
-        if data.get("confirmed") is not True or (mode=="direct" and not route.get("model")):
-            raise ValueError("请在制作页选定模型，再使用该 Agent 制作小样。")
-        model=models.resolve(target,mode,route.get("model"),ark["bot"])
-        planner={"target":target,"mode":mode,"model":model}
-        if route.get("shareFrames") is True and (mode=="queue" or target=="codex" or target in con.APIS):
-            planner["shareFrames"]=True
-        data={**data,"planner":planner}
+    if data.get("planner") is not None:
+        if data.get("confirmed") is not True:
+            raise ValueError("请确认用所选 Agent 制作小样。")
+        data={**data,"planner":automatic_planner(data["planner"])}
     elif data.get("localTemplate") is not True:
         with s.database() as db:
             draft=s.read(db,"draft",data["draft"]) if data.get("draft") else None
@@ -400,10 +407,15 @@ def start_film(data):
 def dispatch(data,film_id=None):
     target=data.get("target")
     mode=data.get("mode","direct" if target=="doubao" else "queue")
-    check_connection(target,mode)
+    if film_id or mode=="auto":
+        planner=automatic_planner(data)
+        mode,selected=planner["mode"],planner["model"]
+        data={**data,"shareFrames":planner.get("shareFrames",False)}
+    else:
+        check_connection(target,mode)
+        selected=models.resolve(target,mode,data.get("model"),ark["bot"])
     if mode=="direct" and data.get("kind")!="draft":
         raise ValueError("此任务类型需要由 MCP 客户端领取。")
-    selected=models.resolve(target,mode,data.get("model"),ark["bot"])
     if data.get("kind")=="draft":
         survey_draft(data["id"])
     with config_lock:
@@ -422,8 +434,80 @@ def dispatch(data,film_id=None):
                     s.put(db,"job",job)
                     launch=True
             if launch:
-                threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+                launch_planner(job)
     return s.public_job(job)
+
+
+def launch_planner(job):
+    threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+
+
+def unstarted_sample_plan(db,key,rev):
+    film=s.read(db,"film",key)
+    if (film["state"]!="sample_running" or not film.get("planPending") or film.get("planComplete")
+            or film.get("sampleDeleted") or not film.get("assignment")):
+        raise ValueError("这版小样已结束或已开始绘制，请刷新查看。")
+    s.check_rev(film,rev)
+    s.check_rev(s.read(db,"draft",film["draft"]),rev)
+    job=s.read(db,"job",film["assignment"])
+    if (job.get("filmId")!=key or job.get("key")!=film["draft"] or job.get("rev")!=rev
+            or job.get("workflow")!="director-v1" or job.get("kind")!="draft" or job.get("mode")!="queue"
+            or job.get("claimedVia") or job.get("claimed") or job.get("receivedByClient") or job.get("started")
+            or job.get("outline") or job.get("directions") or job.get("reportedModel")
+            or (job["status"]!="待领取" and not (job["status"]=="待核对" and job.get("stopReason")=="auto_route"))):
+        raise ValueError("委托已被领取、开始执行或取消。请刷新查看。")
+    return film,job
+
+
+def resume_sample_automation(data, *, recovery=False):
+    if not recovery and data.get("confirmed") is not True:
+        raise ValueError("请确认使用本次选定的自动执行端。")
+    key,rev=data.get("id"),data.get("rev")
+    with s.database() as db:
+        db.execute("BEGIN")
+        _,previous=unstarted_sample_plan(db,key,rev)
+    failure=""
+    try:
+        planner=automatic_planner(previous if recovery else data.get("planner"))
+    except (ValueError,OSError,RuntimeError) as err:
+        if not recovery:
+            raise
+        failure=str(err)
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        film,job=unstarted_sample_plan(db,key,rev)
+        if previous["id"]!=job["id"]:
+            raise ValueError("小样的委托已经改变。")
+        now=time.time()
+        if failure:
+            if job.get("stopReason")=="auto_route" and job.get("note")==failure:
+                return films.public(film)
+            job.update(status="待核对",stopReason="auto_route",note=failure,ended=now)
+            film.update(planIssue=True,phase=failure,updated=now)
+            s.record_event(job,"自动执行端未连接，尚未发送模型请求",now)
+        else:
+            job.update(planner)
+            job.update(status="提交中",started=now,note="",shareFrames=planner.get("shareFrames",False))
+            job.pop("stopReason",None)
+            job.pop("ended",None)
+            film.update(planIssue=False,phase="已开始自动调用编导模型",updated=now,planner=planner)
+            s.record_event(job,f"已自动派发至 {s.AGENTS[job['target']]} · {job['model'] or '本机默认模型'}",now)
+        s.put(db,"job",job)
+        s.put(db,"film",film)
+    if not failure:
+        launch_planner(job)
+    return films.public(film)
+
+
+def recover_unstarted_samples():
+    with s.database() as db:
+        pending=[(f["id"],f["rev"]) for f in s.rows(db,"film") if f.get("planPending") and f.get("assignment")]
+    for key,rev in pending:
+        try:
+            resume_sample_automation({"id":key,"rev":rev},recovery=True)
+        except ValueError:
+            # A live client, another producer, an edit or cancellation can win the transaction.
+            continue
 
 
 def recoverable_format(job,film):
@@ -474,7 +558,7 @@ def retry_job(data,known_format=False):
                    if known_format else "已确认重新提交镜头委托")
             s.record_event(job,label,job["started"])
             s.put(db,"job",job)
-        threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+        launch_planner(job)
     return s.public_job(job)
 
 
@@ -719,7 +803,7 @@ class Handler(BaseHTTPRequestHandler):
                 actions = {"/api/ip":s.save_ip, "/api/draft":s.create_draft, "/api/shot":s.save_shots, "/api/shot/preview":s.preview_shot,
                     "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
                     "/api/film/start":start_film,"/api/film/approve":films.approve,"/api/film/accept-look":films.accept_look,
-                    "/api/film/retry":lambda d:films.retry(d,asr,dispatch),
+                    "/api/film/retry":lambda d:films.retry(d,asr,dispatch),"/api/film/auto-plan":resume_sample_automation,
                     "/api/film/delete-sample":sample_deletion.delete_sample,
                     "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
                     "/api/character/start":start_character, "/api/task/cancel":s.cancel_job,
@@ -800,6 +884,7 @@ def main(open_browser=False,port=0):
     pending.write_text(s.packed({"url":origin,"pid":os.getpid()}),encoding="utf-8")
     pending.replace(marker)
     recover_legacy_format_jobs()
+    recover_unstarted_samples()
     if open_browser:
         webbrowser.open(origin)
     httpd.serve_forever()

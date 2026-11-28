@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import threading
 import time
@@ -10,7 +9,7 @@ import time
 import connections as con
 import studio as s
 
-CLI = {"codex": "codex.exe", "google": "agy"}
+CLI = con.DIRECT_CLI
 GOOGLE_DEFAULT = "gemini-4-neon-high"
 _cache = {}
 _locks = {target: threading.Lock() for target in CLI}
@@ -28,7 +27,7 @@ def cli_catalog(target, refresh):
         cached = _cache.get(target)
         if cached and not refresh and time.monotonic() < cached[0]:
             return cached[1]
-        exe = shutil.which(CLI[target])
+        exe = con.cli_executable(target)
         if not exe:
             raise ValueError("这个客户端的命令行入口当前不可用。")
         command = [exe, "debug", "models"] if target == "codex" else [exe, "models"]

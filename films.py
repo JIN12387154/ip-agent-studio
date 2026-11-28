@@ -132,6 +132,9 @@ def progress(film, task):
     if state == "needs_attention":
         title = f"小样已停止，{name} 暂无新进展" if task.get("stopReason") in ("agent_idle","client_idle") else f"小样已暂停 · {name}"
         detail = (task.get("note") or film.get("phase") or "") + " 视频尚未开始渲染。"
+        if task.get("stopReason")=="auto_route":
+            title="请选择可自动执行的编导模型"
+            detail=task.get("note","")+" 已有的转写和素材可以继续使用。"
     elif state == "awaiting_agent":
         title = f"等待 {name} 领取任务"
         detail = "在客户端打开这期委托。收到镜头安排后，工作台会自动开始制作小样。"
@@ -154,7 +157,8 @@ def progress(film, task):
     return {**events.stage_progress(film,task,state),
             "title":title, "detail":detail, "started": start, "lastAt":last_at, "now":time.time(),
             "events":timeline[-32:], "frames":film.get("renderProgress"),
-            "canRetryAgent":state=="needs_attention" and task.get("mode")=="direct"}
+            "canRetryAgent":state=="needs_attention" and task.get("mode")=="direct",
+            "canChoosePlanner":state=="needs_attention" and task.get("stopReason")=="auto_route"}
 
 
 def status(key):
