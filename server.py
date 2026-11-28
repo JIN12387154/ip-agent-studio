@@ -28,11 +28,12 @@ import model_catalog as models
 import shot_direction
 import character_jobs
 import production_events as events
+import model_transport
 import director
 import video_survey
 
 WEB = s.APP / "web"
-API_VERSION = 12
+API_VERSION = 13
 UPLOAD_LIMITS = {"media": 1_000_000_000, "image": 16_000_000}
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
@@ -149,12 +150,64 @@ def ark_text(job,key,bot):
         raise RuntimeError("方舟绑定的智能体已变化，请重新选择。")
     message = {"model":bot,"stream":False,"messages":[{"role":"user","content":provider_prompt(job)}]}
     req = Request(ARK_URL,data=s.packed(message).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
-    with build_opener(NoRedirect()).open(req,timeout=95) as res:
+    with build_opener(NoRedirect(),*model_transport.handlers()).open(req,timeout=None) as res:
         return json.load(res)["choices"][0]["message"]["content"]
 
 
 def active_attempt(record, job):
     return record["status"] == "提交中" and record.get("started") == job.get("started")
+
+
+def probe_worker(job,kind=None,pid=None):
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        record=s.read(db,"job",job["id"])
+        if not active_attempt(record,job):
+            return False
+        if kind:
+            record["workerProbe"]={"kind":kind,"pid":pid,"ownerPid":os.getpid(),"attempt":job["started"],"checkedAt":time.time()}
+        elif record.pop("workerProbe",None) is None:
+            return True
+        # Keep the old service's SQLite watchdog off this live attempt. A probe is not an output event.
+        s.put(db,"job",record)
+        return True
+
+
+def await_api(job,call):
+    """Observe local request ownership; a nonstreaming endpoint exposes no remote compute signal."""
+    done=threading.Event()
+    result=[]
+    pending=model_transport.PendingRequest()
+
+    def receive():
+        try:
+            result.append((True,pending.run(call)))
+        except Exception as exc:
+            result.append((False,exc))
+        finally:
+            done.set()
+
+    with s.database() as db:
+        if not active_attempt(s.read(db,"job",job["id"]),job):
+            raise InterruptedError("委托已结束")
+    thread=threading.Thread(target=receive,daemon=True)
+    thread.start()
+    try:
+        while thread.is_alive():
+            if not probe_worker(job,"api"):
+                raise InterruptedError("委托已结束")
+            if done.wait(events.PROBE_INTERVAL):
+                break
+        with s.database() as db:
+            if not active_attempt(s.read(db,"job",job["id"]),job):
+                raise InterruptedError("委托已结束")
+        ok,value=result[0]
+        if not ok:
+            raise value
+        return value
+    finally:
+        pending.cancel()
+        probe_worker(job)
 
 
 def agent_event(job, label):
@@ -187,7 +240,11 @@ def follow_agent(job, command, folder, data):
             last_label, last_write = label, now
         return bool(label)
 
-    code = events.follow(command,folder,on_line,source=data,timeout=1800,idle_timeout=events.AGENT_IDLE_SECONDS,current=current)
+    try:
+        code=events.follow(command,folder,on_line,source=data,timeout=None,current=current,
+                           on_alive=lambda pid:probe_worker(job,"cli",pid))
+    finally:
+        probe_worker(job)
     return code, result
 
 
@@ -198,7 +255,7 @@ def google_text(job):
     event={"event":"user","message":{"content":provider_prompt(job)}}
     with tempfile.TemporaryDirectory(prefix="ip-storyboard-") as folder:
         cmd=[agent,"--input-format","stream-json","--output-format","stream-json",
-             "--mode","plan","--sandbox","--disable-slash-commands","--print-timeout","1800s"]
+             "--mode","plan","--sandbox","--disable-slash-commands","--print-timeout","0s"]
         if job.get("model"):
             cmd.extend(["--model",job["model"]])
         code,outcome=follow_agent(job,cmd,folder,(s.packed(event)+"\n").encode("utf-8"))
@@ -238,13 +295,13 @@ def model_reply(job,key,bot):
     elif target=="codex":
         raw=codex_text(job)
     elif target=="doubao":
-        raw=ark_text(job,key,bot)
+        raw=await_api(job,lambda:ark_text(job,key,bot))
     else:
         content=provider_prompt(job)
         if (sheet:=frame_sheet(job)):
             uri="data:image/jpeg;base64,"+base64.b64encode(sheet.read_bytes()).decode("ascii")
             content=[{"type":"text","text":content},{"type":"image_url","image_url":{"url":uri}}]
-        raw=con.completion(target,content,job.get("model",""))
+        raw=await_api(job,lambda:con.completion(target,content,job.get("model","")))
     raw=re.sub(r"^(\x60{3})(?:json)?\s*|\s*(\x60{3})$","",raw.strip(),flags=re.I)
     return json.loads(raw)
 
@@ -284,7 +341,6 @@ def commit_direct_reply(job,result):
 
 def direct_request(job,key,bot):
     target=job["target"]
-    stop_reason=""
     with s.database() as db:
         if not active_attempt(s.read(db,"job",job["id"]),job):
             return
@@ -333,11 +389,6 @@ def direct_request(job,key,bot):
         return
     except HTTPError as err:
         note = f"{s.AGENTS[target]} 返回 HTTP {err.code}。请检查模型、授权和账户状态。"
-    except events.QuietWorker as err:
-        stop_reason="agent_idle"
-        note = str(err)+" 已校验的镜头已保留。"
-    except subprocess.TimeoutExpired:
-        note = "本次调用已达 30 分钟上限，仍未收到完整回复。请先核对执行端。"
     except (TimeoutError,URLError):
         note = "未收到完整回执。请先在执行端核对这次请求，避免重复提交。"
     except RuntimeError as err:
@@ -355,8 +406,6 @@ def direct_request(job,key,bot):
         pending = s.read(db,"job",job["id"])
         if active_attempt(pending,job):
             pending.update({"status":"待核对","note":note,"ended":time.time()})
-            if stop_reason:
-                pending["stopReason"]=stop_reason
             s.put(db,"job",pending)
 
 
@@ -410,6 +459,10 @@ def start_film(data):
     return films.start(data,asr,dispatch)
 
 
+def revise_film(data):
+    return films.revise(data,asr,dispatch,automatic_planner)
+
+
 def dispatch(data,film_id=None):
     target=data.get("target")
     mode=data.get("mode","direct" if target=="doubao" else "queue")
@@ -436,7 +489,7 @@ def dispatch(data,film_id=None):
                 db.execute("BEGIN IMMEDIATE")
                 job = s.read(db,"job",job["id"])
                 if job["status"]=="提交中" and not job.get("started"):
-                    job["started"]=time.time()
+                    job.update(started=time.time(),runnerPid=os.getpid())
                     s.put(db,"job",job)
                     launch=True
             if launch:
@@ -445,7 +498,15 @@ def dispatch(data,film_id=None):
 
 
 def launch_planner(job):
-    threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+    try:
+        threading.Thread(target=direct_request,args=(job,ark["key"],ark["bot"]),daemon=True).start()
+    except RuntimeError:
+        with s.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current=s.read(db,"job",job["id"])
+            if active_attempt(current,job):
+                current.update(status="待核对",ended=time.time(),stopReason="launch_failed",note="工作台未能启动编导任务。")
+                s.put(db,"job",current)
 
 
 def unstarted_sample_plan(db,key,rev):
@@ -493,7 +554,7 @@ def resume_sample_automation(data, *, recovery=False):
             s.record_event(job,"自动执行端未连接，尚未发送模型请求",now)
         else:
             job.update(planner)
-            job.update(status="提交中",started=now,note="",shareFrames=planner.get("shareFrames",False))
+            job.update(status="提交中",started=now,runnerPid=os.getpid(),observeWorker=True,note="",shareFrames=planner.get("shareFrames",False))
             job.pop("stopReason",None)
             job.pop("ended",None)
             film.update(planIssue=False,phase="已开始自动调用编导模型",updated=now,planner=planner)
@@ -559,7 +620,7 @@ def retry_job(data,known_format=False):
                 s.record_event(job,"上次镜头委托等待核对",job.get("ended") or film.get("updated"))
             job.pop("ended",None)
             job.pop("stopReason",None)
-            job.update({"status":"提交中","started":time.time(),"note":""})
+            job.update(status="提交中",started=time.time(),runnerPid=os.getpid(),observeWorker=True,note="")
             label=(f"已自动恢复，继续编导第 {job['completedShots']+1}–{job['sceneCount']} 镜"
                    if known_format else "已确认重新提交镜头委托")
             s.record_event(job,label,job["started"])
@@ -586,23 +647,19 @@ def recover_legacy_format_jobs():
 
 
 def stop_quiet_assignments():
-    now=time.time()
+    """An exited owner cannot deliver its pending reply. Silence alone changes no state."""
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
+        films.check_render_owners(db)
         for row in db.execute("""SELECT body FROM records WHERE kind='job' AND json_extract(body,'$.kind')='draft'
-            AND json_extract(body,'$.status') IN ('提交中','已领取')
-            AND updated < ?""",(now-events.AGENT_IDLE_SECONDS,)).fetchall():
+            AND json_extract(body,'$.status')='提交中' AND json_extract(body,'$.runnerPid') IS NOT NULL""").fetchall():
             job=json.loads(row[0])
-            mcp=job.get("claimedVia")=="mcp" and job["status"]=="已领取"
-            if not mcp and not (job["status"]=="提交中" and job.get("started")):
+            if not events.owner_gone(job["runnerPid"]):
                 continue
-            last=max(job.get(k) or 0 for k in ("activityAt","started","claimed","receivedByClient"))
-            if now-last<=events.AGENT_IDLE_SECONDS:
-                continue
-            reason=(f"连续 {events.AGENT_IDLE_SECONDS} 秒未收到执行端进展，本次等待已停止。已校验的镜头已保留。"
-                    +(" 客户端可重新领取，继续交回本批。" if mcp else " 可以从当前步骤重试。"))
-            job.update(status="待核对",ended=now,note=reason,stopReason="client_idle" if mcp else "agent_idle")
-            s.record_event(job,"执行端反馈超时，本次等待已停止",now)
+            now=time.time()
+            job.update(status="待核对",ended=now,stopReason="owner_exited",
+                       note="负责接收本次模型回复的工作台进程已退出。已保存的镜头仍在，请先核对执行端。")
+            s.record_event(job,"接收模型回复的工作台进程已退出",now)
             s.put(db,"job",job)
 
 
@@ -815,6 +872,7 @@ class Handler(BaseHTTPRequestHandler):
                 actions = {"/api/ip":s.save_ip, "/api/draft":s.create_draft, "/api/shot":s.save_shots, "/api/shot/preview":s.preview_shot,
                     "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
                     "/api/film/start":start_film,"/api/film/approve":films.approve,"/api/film/accept-look":films.accept_look,
+                    "/api/film/revise":revise_film,
                     "/api/film/retry":lambda d:films.retry(d,asr,dispatch),"/api/film/auto-plan":resume_sample_automation,
                     "/api/film/delete-sample":sample_deletion.delete_sample,"/api/film/delete-output":sample_deletion.delete_output,
                     "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
@@ -887,9 +945,6 @@ def main(open_browser=False,port=0):
             for job in s.rows(db,"job"):
                 if job["status"]=="已领取" and job.get("claimedVia")=="cli":
                     job.update(status="待核对",note="工作台上次退出时出图仍在进行，可核对后重试。")
-                    s.put(db,"job",job)
-                if job["status"]=="提交中":
-                    job.update({"status":"待核对","note":"上次服务关闭前未收到完整回执，请先核对执行端。","ended":time.time()})
                     s.put(db,"job",job)
     origin=f"http://127.0.0.1:{httpd.server_port}"
     with s.database() as db:

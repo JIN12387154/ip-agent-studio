@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 import studio as s
+import model_transport
 
 CLIENTS = {
     "codex":("OpenAI Codex",".codex/config.toml",("codex.exe","codex")),
@@ -167,7 +168,7 @@ def api_request(profile,path,payload=None,timeout=8):
         data=s.packed(payload).encode()
         headers["Content-Type"]="application/json"
     req=Request(base_url(profile["base"])+path,data=data,headers=headers)
-    with build_opener(NoRedirect()).open(req,timeout=timeout) as res:
+    with build_opener(NoRedirect(),*model_transport.handlers()).open(req,timeout=timeout) as res:
         return json.loads(res.read(2_500_000))
 
 
@@ -295,5 +296,5 @@ def completion(target,prompt,model=""):
     if selected not in (profile.get("models") or [profile["model"]]):
         raise RuntimeError("接口中的所选模型已变化，请重新选择。")
     response=api_request(profile,"/chat/completions",{"model":selected,"stream":False,
-        "messages":[{"role":"user","content":prompt}]},timeout=120)
+        "messages":[{"role":"user","content":prompt}]},timeout=None)
     return response["choices"][0]["message"]["content"]

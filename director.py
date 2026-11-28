@@ -28,12 +28,48 @@ def units(draft):
     return cues
 
 
+def revision_brief(job):
+    draft=job["snapshot"]
+    revision=job["revision"]
+    original=draft.get("director") or {}
+    batch=(job.get("outline") or {}).get("scenes",[])[len(job.get("directions",[])):][:BATCH]
+    previous=[]
+    first=1
+    for number,shot in enumerate(draft["shots"],1):
+        cues=shot.get("sourceCues",[])
+        count=len(cues) if cues and "".join(c["text"] for c in cues)==shot["text"] else 1
+        last=first+count-1
+        if not batch or (last>=batch[0]["first"] and first<=batch[-1]["last"]):
+            direction=shot.get("direction") or {}
+            reference={k:shot[k] for k in ("start","end","purpose","visual","action","side","motion") if k in shot}
+            reference.update(shot=number,first=first,last=last,
+                             direction=direction if batch else {k:direction[k] for k in ("title","scene","layout","framing") if k in direction})
+            previous.append(reference)
+        first=last+1
+    sample=[]
+    at=0
+    fps=revision["fps"]
+    for clip in revision["sampleSegments"]:
+        length=clip["endFrame"]-clip["startFrame"]
+        sample.append({"shot":clip["shot"],"sampleStart":at/fps,"sampleEnd":(at+length)/fps,
+                       "sourceStart":clip["startFrame"]/fps,"sourceEnd":clip["endFrame"]/fps})
+        at+=length
+    if not sample and revision.get("sampleSeconds"):
+        end=revision["sampleSeconds"]
+        sample.append({"sampleStart":0,"sampleEnd":end,"sourceStart":0,"sourceEnd":end})
+    return {"prompt":revision["prompt"],"parentRev":revision["parentRev"],"previousShots":previous,
+            "previousTheme":original.get("theme"),"previousArt":original.get("art"),"reviewedSample":sample,
+            "instruction":"这是根据审片意见修改已有小样。对应用户在小样里看的镜头和时间，把意见落实到可执行的编导字段，将修改涉及的关键镜头选入新小样的 art.frames。保留未要求改变的设计、原话顺序和音轨。"}
+
+
 def brief(job):
     draft = job["snapshot"]
     cues = units(draft)
     base = {"title":draft["title"], "host":draft["host"]["name"], "persona":draft["host"]["bio"],
             "style":STYLES[draft["template"]], "aspect":draft["aspect"], "source":draft["source"],
             "clock":"原声字幕时间" if draft.get("timed") else "文稿估时，渲染时按实际配音对齐"}
+    if job.get("revision"):
+        base["revision"]=revision_brief(job)
     if draft.get("visualSurvey"):
         base["videoSurvey"] = draft["visualSurvey"]
     if job.get("artReview"):

@@ -198,7 +198,7 @@ async function api(path, data, opts = {}) {
 async function refresh() { state = await api("/api/state"); }
 function stop() { playing = false; cancelAnimationFrame(raf); if (audio) audio.pause(); lastFrame = 0; }
 function go(where) { if (route() === where) render(); else location.hash = where; }
-function closeModal() { if (dialog.open) dialog.close(); dialog.innerHTML = ""; }
+function closeModal() { if (dialog.open) dialog.close(); dialog.innerHTML = ""; dialog.removeAttribute("aria-busy"); }
 
 function modal(titleTxt, body) {
   closeModal();
@@ -209,9 +209,10 @@ function modal(titleTxt, body) {
 dialog.addEventListener("click", e => {
   if (e.target === dialog) {
     const r = dialog.getBoundingClientRect();
-    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeModal();
+    if (dialog.getAttribute("aria-busy") !== "true" && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) closeModal();
   }
 });
+dialog.addEventListener("cancel", e => { if (dialog.getAttribute("aria-busy") === "true") e.preventDefault(); });
 dialog.addEventListener("close", () => dialog.querySelectorAll("video,audio").forEach(el => el.pause()));
 
 function title(h, desc = "", actions = "") {
@@ -1076,7 +1077,7 @@ function activityPanel(f) {
     <div class="activity-head"><div><span class="activity-caption">制作动态</span>
       <h3 id="activity-title" role="status"></h3></div><small id="activity-elapsed"></small></div>
     <ol id="production-steps" class="production-steps" aria-label="实际制作进度"></ol>
-    <p id="activity-detail"></p><p id="activity-silence" class="activity-notice" role="status" hidden></p>
+    <p id="activity-detail"></p><p id="activity-silence" hidden></p>
     <div id="activity-frames" hidden><span id="frame-count"></span><progress aria-label="当前渲染阶段的帧数"></progress></div>
     <div class="activity-foot"><details id="activity-history"><summary>查看制作记录</summary>
       <ol id="activity-events" aria-label="最近反馈在前"></ol></details><small id="activity-last"></small></div>
@@ -1087,30 +1088,43 @@ function paintFilmActivity(f, offline = false) {
   const p = f.progress;
   if (!p || !$("activity-title")) return;
   const setText = (id, value) => { const el = $(id); if (el.textContent !== value) el.textContent = value; };
-  setText("activity-title", p.title);
+  const planning = f.state === "sample_running" && f.planPending && !f.planComplete;
+  const worker = f.state.endsWith("_running") ? p.worker?.state || (planning ? "unknown" : "") : "";
+  const workerTitles = {
+    cli_alive:"编导进程仍在运行", render_alive:"渲染进程仍在运行", api_waiting:"本机正在等待编导 API 回复",
+    unknown:planning ? "暂时无法确认编导是否仍在运行" : "暂时无法确认渲染进程是否仍在运行"
+  };
+  setText("activity-title", offline ? "正在重新连接工作台" : workerTitles[worker] || p.title);
   setText("activity-detail", p.detail);
   $("activity-detail").hidden = !p.detail;
   const live = f.state.endsWith("_running") || f.state === "awaiting_agent";
   const end = live ? p.now : p.lastAt;
   setText("activity-elapsed", (live ? "已用 " : "本次用时 ") + filmDuration(end - p.started));
   const age = Math.max(0, p.now - p.lastAt);
-  setText("activity-last", "最近反馈 " + filmClock(p.lastAt) + (live && age >= 5 ? " · " + filmDuration(age) + "前" : ""));
+  const lastOutput = planning && p.lastOutputAt ? "上次分镜产出 " + filmClock(p.lastOutputAt) + " · " : "";
+  setText("activity-last", lastOutput + "最近制作记录 " + filmClock(p.lastAt) + (live && age >= 5 ? " · " + filmDuration(age) + "前" : ""));
   const quiet = f.state.endsWith("_running") && age >= (p.silenceAfter || 45);
   const stages = $("production-steps");
-  const stamp = JSON.stringify([p.steps, offline, quiet]);
+  const stamp = JSON.stringify([p.steps, offline, quiet, worker]);
   if (stamp !== stages.dataset.stamp) {
     const names = {done:"已完成",active:"进行中",pending:"未开始",waiting:"等待中",stopped:"已停止"};
+    const waitingLabel = offline ? "连接中断" : worker === "api_waiting" ? "等待 API 回复" : worker === "unknown" ? "状态待核实" : quiet && !worker ? "等待新进展" : "";
     stages.innerHTML = (p.steps || []).map((step, i) => {
       const active = step.state === "active";
-      const stale = active && (offline || quiet);
-      const label = stale ? (offline ? "连接中断" : "等待新反馈") : names[step.state];
+      const stale = active && Boolean(waitingLabel);
+      const label = stale ? waitingLabel : names[step.state];
       const count = Number.isFinite(step.done) && step.total > 0 ? ` · ${step.done}/${step.total}` : "";
       return `<li data-state="${stale ? "waiting" : esc(step.state)}" ${active ? 'aria-current="step"' : ""}><span class="node" aria-hidden="true">${step.state==="done"?"✓":step.state==="stopped"?"!":i+1}</span><div><b>${esc(step.label)}</b><small>${esc(label || "")}${count}</small></div></li>`;
     }).join("");
     stages.dataset.stamp = stamp;
   }
-  const message = offline ? "暂时连不上本机工作台，正在重连。这里保留了上一次的制作记录。"
-    : quiet ? `最近 ${filmDuration(age)} 没有新的执行反馈。${p.stallAfter ? "本阶段连续 "+filmDuration(p.stallAfter)+" 无反馈会自动暂停。" : "正在等执行端回执。"}` : "";
+  const checked = p.worker?.checkedAt ? "最近核实 " + filmClock(p.worker.checkedAt) : "";
+  let message = "";
+  if (offline) message = "暂时连不上本机工作台，下面是上一次的制作记录。";
+  else if (worker === "cli_alive" || worker === "render_alive") message = checked;
+  else if (worker === "api_waiting") message = [checked, "服务端未提供模型运行状态。"].filter(Boolean).join(" · ");
+  else if (quiet && !worker) message = "最近 " + filmDuration(age) + " 尚无新的制作记录。";
+  $("activity-silence").classList.toggle("activity-notice", offline || (quiet && !worker));
   setText("activity-silence", message);
   $("activity-silence").hidden = !message;
   const badge = $("film-badge");
@@ -1153,6 +1167,7 @@ function reviewView() {
     ? `<div class="theater"><video class="proof-video ${width < height ? "vertical" : "horizontal"}" src="${esc(url)}" controls playsinline preload="metadata" aria-label="${term}"></video></div>${ranges ? `<nav class="sample-chapters" aria-label="小样片段"><b>小样选段</b>${ranges}</nav>` : ""}`
     : "";
 
+  let reviewControls = "";
   let primaryControls = "";
   let secondaryControls = "";
   if (f.canDeleteOutput) secondaryControls += act("remove-output","删除成片","btn",f.id,"trash");
@@ -1166,7 +1181,10 @@ function reviewView() {
     if (f.assignment && !f.planComplete) secondaryControls += act("cancel-task","取消委托","textlink",f.assignment);
   }
   if (!full && f.sampleUrl && f.current && !working) {
-    primaryControls += act("approve-film", bad ? "按已确认小样重试全片" : "确认小样，生成全片", "btn primary", "", "check");
+    reviewControls += act("approve-film", bad ? "按已确认小样重试全片" : "确认小样，生成全片", "btn primary", "", "check");
+  }
+  if (f.state === "sample_ready" && f.sampleUrl) {
+    reviewControls += act("revise-film", "让 AI 重做小样", "btn revise-proof", "", "refresh");
   }
   if (bad && !f.sampleUrl) {
     primaryControls += act("retry-film", "重新制作小样", "btn primary", "", "refresh");
@@ -1183,6 +1201,11 @@ function reviewView() {
   if (f.draft && !working && !f.planPending) secondaryControls += link("draft/" + f.draft, "调整镜头", "btn", "edit");
   if (f.draft && !working && !f.planPending) secondaryControls += act("aspect-variant", "更改输出画幅", "btn");
 
+  const previous = f.revision && state.films.find(item => item.id === f.revision.parentId);
+  const revisionNote = f.revision ? `<div class="revision-note"><details>
+      <summary>本次修改意见</summary><p>${esc(f.revision.prompt)}</p></details>
+      ${previous ? link("film/" + previous.id, "查看上一版", "btn sm", "back") : ""}</div>` : "";
+  const decisions = reviewControls ? `<div class="review-decisions" role="group" aria-label="审看小样后选择">${reviewControls}</div>` : "";
   return title(f.title, meta, link("library", "返回项目列表", "btn sm", "back")) +
     filmStepper(f.state) +
     `<section class="film-review panel pad">
@@ -1190,7 +1213,8 @@ function reviewView() {
         <h2>${term}</h2>
         <span id="film-badge" class="state ${filmTone(f.state)}">${esc(statusLabel[f.state])}</span>
       </div>
-      ${f.state === "full_running" || f.state === "full_failed" ? activityPanel(f) + content : content + activityPanel(f)}
+      ${revisionNote}
+      ${f.state === "full_running" || f.state === "full_failed" ? activityPanel(f) + content + decisions : content + decisions + activityPanel(f)}
       ${(primaryControls || secondaryControls || f.sampleUrl) ? `<div class="review-bar">
         ${f.sampleUrl ? `<div class="review-info"><span>小样 ${f.sampleSeconds.toFixed(1)} 秒 · 全片 ${f.total.toFixed(1)} 秒</span></div>` : ""}
         <div class="actions">${primaryControls}${secondaryControls}</div>
@@ -1198,6 +1222,70 @@ function reviewView() {
       ${!f.current ? `<div class="notice warn">草稿已有修改，生成全片前请制作最新版本的小样。</div>` : ""}
       <p class="form-error" id="page-error"></p>
     </section>`;
+}
+
+function revisionSubmitState() {
+  const form = $("sample-revision");
+  if (!form) return;
+  const hasFeedback = Boolean($("revision-prompt").value.trim());
+  $("revision-submit").disabled = dialog.getAttribute("aria-busy") === "true" || !hasFeedback || !readPlanner("revision", false);
+}
+
+function reviseSampleDialog(source) {
+  const targets = [...clientOrder, ...apiOrder].filter(hasPlanner);
+  const target = targets.includes(source.planner?.target) ? source.planner.target : defaultPlanner();
+  const fields = targets.length ? `<div class="pair">
+      <label>编导来源<select id="revision-target">${targets.map(k => option(k, providers[k].full, target)).join("")}</select></label>
+      <div id="revision-model-box" data-parent-target="${esc(source.planner?.target)}" data-parent-model="${esc(source.planner?.model)}" aria-live="polite"></div>
+    </div><div class="small" id="revision-model-help"></div>` :
+    `<p class="small">重做小样需要先连接一个能自动编导的模型。 ${link("agents", "连接 Agent 或 API", "textlink")}</p>`;
+  modal("让 AI 重做小样", `<form class="form" id="sample-revision">
+    <label>修改意见<textarea id="revision-prompt" rows="4" maxlength="2000" required autofocus
+      placeholder="例如：第 1 镜标题缩成一行，人物移到左下角；第 12 镜用两张卡片演示任务交接。"></textarea></label>
+    ${fields}
+    <p class="small">AI 会根据本版分镜和你的意见生成新小样。原版仍可播放，新版审看通过后再生成全片。</p>
+    <div class="actions"><button type="submit" id="revision-submit" class="btn primary" disabled>${icon("refresh")}提交并重做小样</button>
+      ${act("close", "取消", "btn")}</div>
+  </form>`);
+  const form = $("sample-revision");
+  let lastBody = "", request = "";
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if ($("revision-submit").disabled) return;
+    const feedback = $("revision-prompt").value.trim();
+    if (!feedback) return;
+    const planner = readPlanner("revision");
+    const body = {id:source.id, rev:source.rev, sampleHash:source.sampleHash, prompt:feedback, planner, confirmed:true};
+    const serialized = JSON.stringify(body);
+    if (serialized !== lastBody) { lastBody = serialized; request = crypto.randomUUID(); }
+    const submit = $("revision-submit");
+    dialog.setAttribute("aria-busy", "true");
+    form.inert = true;
+    dialog.querySelector(".close").disabled = true;
+    submit.textContent = "正在提交…";
+    submit.disabled = true;
+    $("modal-error").textContent = "";
+    try {
+      const next = await api("/api/film/revise", {...body, request}, {signal:AbortSignal.timeout(30000)});
+      if (form.isConnected && dialog.open && route() === "film/" + source.id) {
+        closeModal();
+        go("film/" + next.id);
+      }
+      note("已提交修改意见，可以在项目列表查看新小样");
+      await refresh();
+    } catch (err) {
+      if (form.isConnected && dialog.open) showError(err.name === "TimeoutError" ? Error("工作台尚未返回提交结果。可用相同意见再次提交以查询这次任务。") : err);
+    } finally {
+      if (form.isConnected) {
+        dialog.removeAttribute("aria-busy");
+        form.inert = false;
+        dialog.querySelector(".close").disabled = false;
+        submit.innerHTML = icon("refresh") + "提交并重做小样";
+        revisionSubmitState();
+      }
+    }
+  });
+  if (targets.length) loadModelField("revision", target, "direct");
 }
 
 function watchFilm(key, turn) {
@@ -1465,6 +1553,7 @@ async function action(name, value, el) {
     await api("/api/film/approve", { id: film.id, rev: film.rev, sampleHash: film.sampleHash, confirmed: true });
     await render(); return;
   }
+  if (name === "revise-film") { reviseSampleDialog(film); return; }
   if (name === "retry-film") {
     const j = await api("/api/film/retry", { id: film.id, request: crypto.randomUUID() });
     await refresh(); go("film/" + j.id); return;
@@ -1666,7 +1755,8 @@ document.addEventListener("change", async e => {
     return;
   }
   if (el.id==="character-target") { await setCharacterModel(); return; }
-  if (el.id === "build-model" || el.id === "assign-model" || el.id === "character-model") {
+  if (el.id === "revision-target") { await loadModelField("revision", el.value, "direct"); return; }
+  if (el.id === "build-model" || el.id === "assign-model" || el.id === "character-model" || el.id === "revision-model") {
     modelChanged(el.id.split("-")[0], true);
     return;
   }
@@ -1723,6 +1813,7 @@ document.addEventListener("drop", async e => {
 
 document.addEventListener("input", e => {
   const id = e.target.id;
+  if (id === "revision-prompt") { revisionSubmitState(); return; }
   if (id === "build-model-id" || id === "assign-model-id" || id === "character-model-id") {
     modelChanged(id.split("-")[0], true);
     return;
@@ -1761,11 +1852,11 @@ async function boot() {
   try {
     await refresh();
     const active = state.tests.find(item => item.id === "studio-server");
-    if (active?.apiVersion >= 12 && /^http:\/\/127\.0\.0\.1:\d+$/.test(active.url) && active.url !== location.origin) {
+    if (active?.apiVersion >= 13 && /^http:\/\/127\.0\.0\.1:\d+$/.test(active.url) && active.url !== location.origin) {
       location.replace(active.url + location.search + location.hash);
       return;
     }
-    if ((state.apiVersion || 0) < 12) {
+    if ((state.apiVersion || 0) < 13) {
       throw Error("请双击项目里的「打开工作台.cmd」载入新版。");
     }
     await Promise.all(["/model-picker.js","/shot-motion.js","/paper-set.js","/paper-stage.js","/task-panel.js"].map(src => new Promise((resolve, reject) => {

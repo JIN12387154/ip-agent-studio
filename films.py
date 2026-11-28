@@ -74,6 +74,7 @@ def set_job(key,**values):
         job.update(values,updated=time.time())
         if "phase" in values:
             job.pop("renderProgress",None)
+            job.pop("renderProbe",None)
             s.record_event(job,values["phase"],job["updated"])
         return s.put(db,"film",job)
 
@@ -83,7 +84,7 @@ def can_delete_output(job):
 
 
 def public(job):
-    return {k:v for k,v in job.items() if k not in ("input","snapshot","activity","activityAt","renderProgress")} | {
+    return {k:v for k,v in job.items() if k not in ("input","snapshot","activity","activityAt","renderProgress","renderProbe")} | {
         "canDeleteOutput":can_delete_output(job),
         "sampleMode":job.get("sampleMode") or ("opening" if job.get("sampleHash") and not job.get("sampleSegments") else "highlights"),
         "hasLookboard":bool(job.get("snapshot",{}).get("director",{}).get("art"))}
@@ -178,7 +179,7 @@ def status(key):
         return out
 
 
-def start(data,asr,submit_plan=None):
+def start(data,asr,submit_plan=None,*,revision=None):
     request=s.string(data.get("request"),"制作标识",64)
     sample_mode=s.enum(data.get("sampleMode","highlights"),("highlights","opening"),"小样范围")
     if not re.fullmatch("[a-f0-9-]{32,36}",request):
@@ -224,10 +225,75 @@ def start(data,asr,submit_plan=None):
              "sampleMode":sample_mode}
         if draft:
             job["snapshot"]=draft
+        if revision:
+            job["revision"]=revision
         if planner:
             job["planner"]=planner
         elif draft and draft.get("planner"):
             job.update(planner=draft["planner"],planComplete=True)
+        s.put(db,"film",job)
+    POOL.submit(produce,job["id"],False,asr,submit_plan)
+    return public(job)
+
+
+def revise(data,asr,submit_plan,resolve_planner):
+    """Branch from the exact proof that the viewer saw, including its original cue clock."""
+    prompt=s.string(data.get("prompt"),"小样修改意见",2000)
+    request=s.string(data.get("request"),"制作标识",64)
+    if data.get("confirmed") is not True or not re.fullmatch("[a-f0-9-]{32,36}",request):
+        raise ValueError("请在小样审片页提交本次修改意见。")
+    parent_id=data.get("id")
+    if not isinstance(parent_id,str) or not re.fullmatch("[a-f0-9]{32}",parent_id):
+        raise ValueError("小样标识无效。")
+
+    def prior_request(db):
+        row=db.execute("SELECT body FROM records WHERE kind='film' AND json_extract(body,'$.request')=?",(request,)).fetchone()
+        if row:
+            existing=json.loads(row[0])
+            previous=existing.get("revision") or {}
+            if (previous.get("parentId")!=parent_id or previous.get("parentRev")!=data.get("rev")
+                    or previous.get("prompt")!=prompt or previous.get("parentHash")!=data.get("sampleHash")):
+                raise ValueError("这次提交标识已用于另一项制作，请重新打开修改窗口。")
+            s.check_sample(existing)
+            return public(existing)
+
+    with s.database() as db:
+        existing=prior_request(db)
+        if existing:
+            return existing
+        parent=s.read(db,"film",parent_id)
+        base=parent.get("snapshot") or s.read(db,"draft",parent["draft"])
+    route=data.get("planner") or parent.get("planner") or base.get("planner")
+    if not route:
+        raise ValueError("请先选择一个已连接、可自动执行的编导模型。")
+    planner=resolve_planner(route)
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing=prior_request(db)
+        if existing:
+            return existing
+        parent=s.read(db,"film",parent_id)
+        s.check_sample(parent)
+        if (parent["state"]!="sample_ready" or not parent.get("sampleHash")
+                or data.get("sampleHash")!=parent["sampleHash"] or data.get("rev")!=parent.get("rev")):
+            raise ValueError("只能在当前待确认的小样上提交修改，请刷新后再试。")
+        sample=ROOT/parent_id/"sample.mp4"
+        if not sample.is_file() or digest(sample)!=parent["sampleHash"]:
+            raise ValueError("原小样文件已变化或缺失，请刷新后核对。")
+        base=parent.get("snapshot") or s.read(db,"draft",parent["draft"])
+        s.check_rev(base,parent["rev"])
+        now=time.time()
+        draft={**base,"id":s.uid(),"updated":now}
+        s.put(db,"draft",draft)
+        mode=public(parent)["sampleMode"]
+        revision={"parentId":parent_id,"parentRev":parent["rev"],"parentHash":parent["sampleHash"],"prompt":prompt,"sampleMode":mode,
+                  "sampleSegments":parent.get("sampleSegments",[]),"sampleSeconds":parent.get("sampleSeconds"),"fps":parent.get("fps") or FPS}
+        job={"id":s.uid(),"request":request,"draft":draft["id"],"rev":draft["rev"],"title":draft["title"],
+             "aspect":draft["aspect"],"state":"sample_running","phase":"已收到修改意见，准备调用编导模型",
+             "created":now,"updated":now,"snapshot":draft,"planner":planner,"revision":revision,
+             "input":{k:v for k,v in (parent.get("input") or {}).items() if k in ("enableAudioFx","keepFootage")},
+             "sampleMode":mode}
+        s.record_event(job,job["phase"],now)
         s.put(db,"film",job)
     POOL.submit(produce,job["id"],False,asr,submit_plan)
     return public(job)
@@ -244,7 +310,8 @@ def retry(data,asr,submit_plan=None):
         inputs={"draft":job["draft"],"rev":s.read(db,"draft",job["draft"])["rev"]} if job.get("draft") else job["input"]
         if job.get("planner") and not job.get("planComplete"):
             inputs={**inputs,"planner":job["planner"]}
-    return start({**inputs,"sampleMode":job.get("sampleMode","highlights"),"request":data.get("request")},asr,submit_plan)
+    return start({**inputs,"sampleMode":job.get("sampleMode","highlights"),"request":data.get("request")},asr,submit_plan,
+                 revision=job.get("revision"))
 
 
 def approve(data):
@@ -306,6 +373,26 @@ def queue_legacy_look(db,job):
     return True
 
 
+def interrupted_film(db,job):
+    job.update(state="full_failed" if job["state"]=="full_running" else "sample_failed",
+               error="负责接收制作结果的工作台进程已退出，可以继续重试。",phase="制作已中断",updated=time.time())
+    job.pop("renderProgress",None)
+    job.pop("renderProbe",None)
+    s.record_event(job,job["phase"],job["updated"])
+    s.put(db,"film",job)
+
+
+def check_render_owners(db):
+    for row in db.execute("""SELECT body FROM records WHERE kind='film'
+            AND json_extract(body,'$.state') IN ('sample_running','full_running')
+            AND json_extract(body,'$.renderProbe.ownerPid') IS NOT NULL""").fetchall():
+        job=json.loads(row[0])
+        probe=job["renderProbe"]
+        attempt=job.get("approved" if job["state"]=="full_running" else "created")
+        if probe.get("attempt")==attempt and events.owner_gone(probe["ownerPid"]):
+            interrupted_film(db,job)
+
+
 def recover(pending_only=False):
     resumed=[]
     discarded=[]
@@ -329,11 +416,9 @@ def recover(pending_only=False):
                     _waiting.add(job["id"])
                 continue
             if not pending_only and job["state"] in ("sample_running","full_running"):
-                job.update(state="full_failed" if job["state"]=="full_running" else "sample_failed",
-                           error="上次服务在制作期间退出，可以继续重试。",phase="制作已中断",updated=time.time())
-                job.pop("renderProgress",None)
-                s.record_event(job,job["phase"],job["updated"])
-                s.put(db,"film",job)
+                owner=(job.get("renderProbe") or {}).get("ownerPid")
+                if not owner or events.owner_gone(owner):
+                    interrupted_film(db,job)
     for key in resumed:
         POOL.submit(produce,key,False,None)
     for key in discarded:
@@ -375,11 +460,22 @@ def advance_agents():
             POOL.submit(produce,key,False,None)
 
 
-def run(cmd,folder,env=None,timeout=300,on_line=None,current=None):
+def probe_render(key,full,attempt,pid):
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job=s.read(db,"film",key)
+        if (job["state"]!=("full_running" if full else "sample_running")
+                or job.get("approved" if full else "created")!=attempt or job.get("sampleDeleted")):
+            raise InterruptedError("渲染已结束")
+        job["renderProbe"]={"kind":"render","pid":pid,"ownerPid":os.getpid(),"attempt":attempt,"checkedAt":time.time()}
+        s.put(db,"film",job)
+
+
+def run(cmd,folder,env=None,timeout=300,on_line=None,current=None,on_alive=None):
     with (folder/"production.log").open("ab") as log:
         command=[str(x) for x in cmd]
         if on_line:
-            code=events.follow(command,folder,on_line,env=env,log=log,timeout=timeout,idle_timeout=events.RENDER_IDLE_SECONDS,current=current)
+            code=events.follow(command,folder,on_line,env=env,log=log,timeout=timeout,current=current,on_alive=on_alive)
         else:
             code=subprocess.run(command,cwd=folder,stdout=log,stderr=subprocess.STDOUT,env=env,timeout=timeout,creationflags=HIDDEN).returncode
     if code:
@@ -489,7 +585,8 @@ def encode(key,spec,folder,full):
     video=folder/(name+"-picture.mp4")
     set_job(key,phase=f"检查{phase}画面与时间线")
     run(["node",cli,"check",folder],folder,env,timeout=180)
-    set_job(key,phase=f"编码{phase} · {seconds:.1f} 秒")
+    rendering=set_job(key,phase=f"编码{phase} · {seconds:.1f} 秒")
+    attempt=rendering["approved" if full else "created"]
     previous, last_label, last_write = None, "", 0
 
     def report_frame(line):
@@ -512,7 +609,8 @@ def encode(key,spec,folder,full):
         return True
 
     run(["node",cli,"render",folder,"--workers","1","--fps",str(FPS),"--quality","standard","--output",video],
-        folder,env,max(360,int(seconds*12)),report_frame,None if full else lambda:not sample_deleted(key))
+        folder,env,None,report_frame,None if full else lambda:not sample_deleted(key),
+        on_alive=lambda pid:probe_render(key,full,attempt,pid))
     set_job(key,phase=f"合成声音并校验{phase}")
     tmp=folder/(name+".pending.mp4")
     audio_options=["-filter_complex",sample_cut.audio_filter(excerpts,FPS),"-map","[speech]"] if excerpts else ["-map","1:a:0","-af","apad"]

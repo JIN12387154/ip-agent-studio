@@ -2585,6 +2585,24 @@ details[open] > summary::before {
   padding-top: 4px;
 }
 
+.review-decisions, .revision-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.review-decisions .btn { min-height: 42px; }
+.btn.revise-proof { color: var(--pine); background: var(--sage-soft); border-color: var(--pine); }
+.btn.revise-proof:hover:not(:disabled) { background: var(--sage); }
+.revision-note details { min-width: 0; flex: 1; }
+.revision-note summary { cursor: pointer; font-size: 14px; font-weight: 650; }
+.revision-note p { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; }
+#revision-submit:disabled { opacity: .55; cursor: not-allowed; }
+@media (max-width: 660px) {
+  .review-decisions .btn { flex: 1 1 138px; white-space: normal; }
+}
+
 .review-info {
   display: flex;
   flex-direction: column;

@@ -60,22 +60,20 @@ class RecoveryTests(unittest.TestCase):
         with s.database() as db:
             self.assertEqual(s.read(db,"job",job["id"])["status"],"待核对")
 
-    def test_stalled_mcp_can_resume_but_unclaimed_tasks_do_not_time_out(self):
+    def test_silence_alone_does_not_revoke_a_claimed_external_task(self):
         task=self.job(mode="queue")
         server.stop_quiet_assignments()
         with s.database() as db:
             self.assertEqual(s.read(db,"job",task["id"])["status"],"待领取")
         s.claim_job(task["id"],"codex","mcp")
-        with patch("server.time.time",return_value=time.time()+events.AGENT_IDLE_SECONDS+10):
+        with patch("server.time.time",return_value=time.time()+3600):
             server.stop_quiet_assignments()
         with s.database() as db:
-            stopped=s.read(db,"job",task["id"])
-            self.assertEqual(stopped["stopReason"],"client_idle")
-        task,claimed=s.claim_job(task["id"],"codex","mcp")
-        self.assertTrue(claimed)
-        self.assertNotIn("stopReason",task)
+            current=s.read(db,"job",task["id"])
+            self.assertEqual(current["status"],"已领取")
+            self.assertNotIn("stopReason",current)
 
-    def test_watchdog_terminates_a_silent_worker(self):
+    def test_render_worker_can_opt_in_to_an_idle_timeout(self):
         with self.assertRaisesRegex(events.QuietWorker,"停止"):
             events.follow([sys.executable,"-c","import time;time.sleep(10)"],None,lambda _:False,
                           timeout=6,idle_timeout=.1)
@@ -96,6 +94,6 @@ class RecoveryTests(unittest.TestCase):
         p=films.progress(film,task)
         self.assertEqual([(s["state"]) for s in p["steps"]],["done","done","active","pending","pending"])
         self.assertEqual((p["steps"][2]["done"],p["steps"][2]["total"]),(15,19))
-        self.assertEqual(p["stallAfter"],events.AGENT_IDLE_SECONDS)
+        self.assertIsNone(p["stallAfter"])
         task.update(status="待核对")
         self.assertEqual(films.progress(film,task)["steps"][2]["state"],"stopped")

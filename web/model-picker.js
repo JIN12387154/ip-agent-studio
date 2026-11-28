@@ -66,6 +66,7 @@ function modelChanged(scope, save) {
     build.selectedPlanner = choice;
     updateBuildSummary();
   }
+  if (scope === "revision") revisionSubmitState();
 }
 
 async function loadModelField(scope, target, mode, refresh = false) {
@@ -74,6 +75,7 @@ async function loadModelField(scope, target, mode, refresh = false) {
   const ticket = Symbol();
   box.ticket = ticket;
   Object.assign(box.dataset, {target, mode, ready: "no"});
+  if (scope === "revision") revisionSubmitState();
   if (scope === "build") build.selectedPlanner = null;
   const selectId = scope + "-model";
   const stub = label => `<label>模型<select id="${selectId}" disabled><option>${label}</option></select></label>`;
@@ -92,7 +94,8 @@ async function loadModelField(scope, target, mode, refresh = false) {
     if (refresh) query.set("refresh","1");
     const result = await api("/api/models?" + query);
     if (!box.isConnected || box.ticket !== ticket) return;
-    const saved = modelPreference(target + "." + mode);
+    const parentModel = box.dataset.parentTarget === target && box.dataset.parentModel;
+    const saved = parentModel || modelPreference(target + "." + mode);
     let options, extra = "";
     if (result.kind === "client") {
       const selected = saved ? clientModelValue : "";
@@ -109,7 +112,8 @@ async function loadModelField(scope, target, mode, refresh = false) {
       } else {
         const localApi = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)/i.test(state.agents[target]?.base || "");
         const usage = localApi ? "由本机接口处理。" : "使用该账户额度。";
-        help.innerHTML = scope==="character" ? `通过本机 CLI 启动所选 Agent，使用角色设定及母图制作视图。${reload}` : `${esc(result.source)}。制作时将本期文字交给该模型安排镜头，${usage} ${reload}`;
+        help.innerHTML = scope==="character" ? `通过本机 CLI 启动所选 Agent，使用角色设定及母图制作视图。${reload}` : scope==="revision" ?
+          `将修改意见和原分镜交给所选模型，${usage} ${reload}` : `${esc(result.source)}。制作时将本期文字交给该模型安排镜头，${usage} ${reload}`;
       }
     }
     box.innerHTML = `<label>模型<select id="${selectId}">${options}</select></label>${extra}`;

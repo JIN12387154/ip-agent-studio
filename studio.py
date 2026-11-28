@@ -93,6 +93,12 @@ def initialize():
             BEFORE UPDATE ON records WHEN OLD.kind='job' AND json_extract(OLD.body,'$.status')='已取消'
             AND json_extract(NEW.body,'$.status')!='已取消'
             BEGIN SELECT RAISE(ABORT,'assignment cancelled'); END""")
+        # Pre-upgrade services may still scan this database while their own films finish.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS keep_observed_model_wait
+            BEFORE UPDATE ON records WHEN OLD.kind='job' AND json_extract(OLD.body,'$.observeWorker')=1
+            AND json_extract(NEW.body,'$.status')='待核对'
+            AND json_extract(NEW.body,'$.stopReason') IN ('agent_idle','client_idle')
+            BEGIN SELECT RAISE(IGNORE); END""")
         sample = {"id": "xiaojing", "name": "小镜", "bio": "帮第一次剪视频的人解决一个具体问题。", "tone": "亲切、直截了当",
                   "look": "圆框眼镜、短黑发、米白上衣，讲重点时用右手指向画面。", "views": {"front": "/assets/host.webp"}, "rev": 1}
         db.execute("INSERT OR IGNORE INTO records VALUES ('ip',?,?,?)", (sample["id"], packed(sample), 0))
@@ -326,6 +332,8 @@ def queue(kind, key, target, mode="queue", model="", film_id=None, directed=Fals
         task = put(db, "job", {"id": uid(), "kind": kind, "key": key, "rev": item["rev"], "target": target, "model":model, "filmId":film_id,
             "title": item.get("title") or item["name"], "mode":mode, "status": "提交中" if mode=="direct" else "待领取",
             "created": time.time(), "note": "", "snapshot": item,
+            **({"revision":film["revision"]} if film_id and film.get("revision") else {}),
+            **({"observeWorker":True} if kind=="draft" else {}),
             **({"workflow":"director-v1","shareFrames":share_frames is True,"artReview":art_review} if directed and kind=="draft" else {})})
         if film_id:
             check_rev(item,film["rev"])
@@ -342,7 +350,7 @@ def queue(kind, key, target, mode="queue", model="", film_id=None, directed=Fals
 
 
 def public_job(job):
-    return {k:v for k,v in job.items() if k not in ("snapshot","outline","directions")}
+    return {k:v for k,v in job.items() if k not in ("snapshot","outline","directions","workerProbe","runnerPid","observeWorker")}
 
 
 def job_list(db):
@@ -489,6 +497,7 @@ def deliver_outline(key,target,outline,model_used="",attempt=None):
         check_rev(read(db,"draft",job["key"]),job["rev"])
         job.update(outline=plan,sceneCount=len(plan["scenes"]),completedShots=0,directions=[])
         record_event(job,f"全片拆解已保存：{len(director.units(job['snapshot']))} 段原话编为 {job['sceneCount']} 镜")
+        job["lastOutputAt"]=job["activityAt"]
         put(db,"job",job)
         return public_job(job)
 
@@ -519,10 +528,24 @@ def save_directed_batch(db,job,changes,model_used):
     done=len(job["directions"])
     job["completedShots"]=done
     record_event(job,f"可执行镜头已校验 {done} / {job['sceneCount']}")
+    job["lastOutputAt"]=job["activityAt"]
     if done < job["sceneCount"]:
         put(db,"job",job)
         return public_job(job)
-    draft["shots"]=director.assemble(job["snapshot"],job["outline"],job["directions"])
+    shots=director.assemble(job["snapshot"],job["outline"],job["directions"])
+    if job.get("revision"):
+        visual_keys=("start","end","side","motion","direction")
+        def visuals(items):
+            return [[s.get(k) for k in visual_keys] for s in items]
+        previous=job["snapshot"]
+        revision=job["revision"]
+        old_clips=revision.get("sampleSegments") or (previous.get("director") or {}).get("art",{}).get("frames",[])
+        old_selection=sorted({clip["shot"] for clip in old_clips})
+        new_selection=sorted({frame["shot"] for frame in job["outline"].get("art",{}).get("frames",[])})
+        if (visuals(previous["shots"])==visuals(shots)
+                and (revision.get("sampleMode")=="opening" or old_selection==new_selection)):
+            raise ValueError("模型交回的画面和选段与原小样相同，请将修改意见落实到镜头构图、动作或选段。")
+    draft["shots"]=shots
     draft["director"]={**job["outline"],"style":draft["template"],"sourceCount":len(director.units(job["snapshot"]))}
     return finish_job(db,job,draft,model_used)
 

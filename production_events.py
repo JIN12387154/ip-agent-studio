@@ -7,13 +7,52 @@ import tempfile
 import threading
 import time
 
-AGENT_IDLE_SECONDS = 180
-RENDER_IDLE_SECONDS = 300
+PROBE_INTERVAL = 8
+PROBE_MAX_AGE = 30
 SILENCE_NOTICE_SECONDS = 45
 
 
 class QuietWorker(TimeoutError):
     pass
+
+
+def owner_gone(pid):
+    """Only a confirmed exit may stop a silent assignment owned by another server."""
+    if type(pid) is not int or pid<=0 or pid==os.getpid():
+        return False
+    if os.name=="nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.OpenProcess.restype=wintypes.HANDLE
+        handle=kernel.OpenProcess(0x100000,False,pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error()==87  # ERROR_INVALID_PARAMETER: no such PID
+        try:
+            return kernel.WaitForSingleObject(wintypes.HANDLE(handle),0)==0
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        os.kill(pid,0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def probe_state(probe,attempt):
+    if not probe or probe.get("attempt")!=attempt:
+        probe={}
+    at=probe.get("checkedAt")
+    state="unknown"
+    owner=probe.get("ownerPid")
+    if at and 0<=time.time()-at<=PROBE_MAX_AGE and type(owner) is int and owner>0 and not owner_gone(owner):
+        if probe.get("kind") in ("cli","render") and type(probe.get("pid")) is int and probe["pid"]>0 and not owner_gone(probe["pid"]):
+            state=probe["kind"]+"_alive"
+        elif probe.get("kind")=="api":
+            state="api_waiting"
+    return {"state":state,"checkedAt":at}
 
 
 def stage_progress(film, task, state):
@@ -51,16 +90,17 @@ def stage_progress(film, task, state):
         if key=="render" and render.get("total"):
             step.update(done=render["done"],total=render["total"])
         result.append(step)
-    stall=None
-    if state=="sample_running" and film.get("planPending") and not film.get("planComplete") and (
-            task.get("status")=="提交中" or task.get("claimedVia")=="mcp"):
-        stall=AGENT_IDLE_SECONDS
-    elif state in ("sample_running","full_running") and (render or "编码" in film.get("phase","")):
-        stall=RENDER_IDLE_SECONDS
-    return {"steps":result,"stallAfter":stall,"silenceAfter":SILENCE_NOTICE_SECONDS}
+    worker=None
+    if state in ("sample_running","full_running") and (render or "编码" in film.get("phase","")):
+        worker=probe_state(film.get("renderProbe"),film.get("approved") if full else film.get("created"))
+    elif state=="sample_running" and film.get("planPending") and not film.get("planComplete") and task.get("status") in ("已领取","提交中"):
+        worker=probe_state(task.get("workerProbe"),task.get("started"))
+    output_at=task.get("lastOutputAt") or max((e["at"] for e in task.get("activity",[])
+        if e["label"].startswith(("全片拆解已保存","可执行镜头已校验"))),default=None)
+    return {"steps":result,"stallAfter":None,"silenceAfter":SILENCE_NOTICE_SECONDS,"worker":worker,"lastOutputAt":output_at}
 
 
-def follow(command, folder, on_line, *, source=b"", log=None, env=None, timeout, idle_timeout=None, current=None):
+def follow(command, folder, on_line, *, source=b"", log=None, env=None, timeout=None, idle_timeout=None, current=None, on_alive=None):
     """on_line returns True on a recognised worker event. Only those events reset idle time."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     with tempfile.TemporaryFile() as input_file:
@@ -79,12 +119,12 @@ def follow(command, folder, on_line, *, source=b"", log=None, env=None, timeout,
 
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
-        started = last_event = next_check = time.monotonic()
+        started = last_event = next_check = next_probe = time.monotonic()
         eof = False
         try:
             while not eof or proc.poll() is None:
                 now = time.monotonic()
-                if now - started >= timeout:
+                if timeout is not None and now - started >= timeout:
                     raise subprocess.TimeoutExpired(command, timeout)
                 if idle_timeout and now - last_event >= idle_timeout:
                     raise QuietWorker(f"连续 {idle_timeout:g} 秒没有收到新的执行进度，已停止本轮执行。")
@@ -92,6 +132,9 @@ def follow(command, folder, on_line, *, source=b"", log=None, env=None, timeout,
                     if not current():
                         raise InterruptedError("委托已结束")
                     next_check = now + 2
+                if on_alive and now>=next_probe and proc.poll() is None:
+                    on_alive(proc.pid)
+                    next_probe=now+PROBE_INTERVAL
                 try:
                     line = lines.get(timeout=.35)
                 except Empty:
