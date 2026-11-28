@@ -78,8 +78,13 @@ def set_job(key,**values):
         return s.put(db,"film",job)
 
 
+def can_delete_output(job):
+    return job["state"]=="output_deleting" or (job["state"]=="complete" and bool(job.get("fullUrl")))
+
+
 def public(job):
     return {k:v for k,v in job.items() if k not in ("input","snapshot","activity","activityAt","renderProgress")} | {
+        "canDeleteOutput":can_delete_output(job),
         "sampleMode":job.get("sampleMode") or ("opening" if job.get("sampleHash") and not job.get("sampleSegments") else "highlights"),
         "hasLookboard":bool(job.get("snapshot",{}).get("director",{}).get("art"))}
 
@@ -307,6 +312,8 @@ def recover(pending_only=False):
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
         for job in s.rows(db,"film"):
+            if job.get("outputDeleted") or job["state"]=="output_deleting":
+                continue
             if job.get("sampleDeleted"):
                 discarded.append(job["id"])
                 continue

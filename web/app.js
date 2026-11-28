@@ -73,6 +73,7 @@ const statusLabel = {
   sample_ready: "待确认小样",
   full_running: "全片制作中",
   complete: "全片已生成",
+  output_deleting: "成片待清理",
   sample_failed: "小样待重试",
   full_failed: "全片待重试"
 };
@@ -119,7 +120,7 @@ function agentStatus(k) {
 // 统一计算项目/视频状态的语义颜色
 function filmTone(st) {
   if (st === "complete") return "ok";
-  if (st === "needs_attention" || st === "awaiting_agent" || st === "look_review") return "ready";
+  if (st === "needs_attention" || st === "awaiting_agent" || st === "look_review" || st === "output_deleting") return "ready";
   if (st === "sample_ready") return "ready";
   if (st === "sample_running" || st === "full_running") return "running";
   if (st === "sample_failed" || st === "full_failed") return "error";
@@ -145,6 +146,7 @@ function allProjects() {
       id: f.id,
       kind: "film",
       deleteMode: f.deleteMode,
+      canDeleteOutput: f.canDeleteOutput,
       rev: f.rev,
       state: f.state,
       title: f.title,
@@ -321,6 +323,7 @@ function renderProjectList(items, limit = Infinity, emptyText = "制作的项目
   return `<div class="list">${sliced.map(j => {
     const isWide = j.aspect === "16:9";
     const remove = manage && j.deleteMode ? act("remove-proof","删除小样","proof-delete",j.id,"trash") : "";
+    const removeOutput = manage && j.canDeleteOutput ? act("remove-output","删除成片","proof-delete",j.id,"trash") : "";
     return `<div class="project-list-item"><a class="list-row" style="text-decoration:none" href="#${j.url}">
       <div class="row grow">
         <span class="project-badge" title="${aspectLabel(j.aspect)}"><i class="ratio-mini ${isWide ? "wide" : "tall"}"></i></span>
@@ -337,7 +340,7 @@ function renderProjectList(items, limit = Infinity, emptyText = "制作的项目
         <span class="state ${j.tone}">${esc(j.statusText)}</span>
         <span class="row-arrow">${icon("arrow")}</span>
       </div>
-    </a>${remove}</div>`;
+    </a>${remove || removeOutput ? `<div class="list-delete-actions">${remove}${removeOutput}</div>` : ""}</div>`;
   }).join("")}</div>`;
 }
 
@@ -406,6 +409,8 @@ function newBuild(ip = currentIp, series = null, template = "paper") {
     text: "",
     source: "text",
     sampleMode: "highlights",
+    enableAudioFx: true,
+    keepFootage: true,
     media: null,
     plannerTarget: defaultPlanner(),
     selectedPlanner: null,
@@ -444,7 +449,7 @@ function sourceBox() {
   return `<label class="dropzone" id="media-dropzone">
     <span class="dz-icon">${icon("upload")}</span>
     <strong>点击选择或拖拽${isAudio ? "录音文件" : "带人声的视频"}到这里</strong>
-    <span>${isAudio ? "支持 WAV / MP3 / M4A / FLAC / AAC" : "支持 MP4 / MOV / MKV / WebM"} · 最大 100 MB · 自动识别字幕并保留原声</span>
+    <span>${isAudio ? "支持 WAV / MP3 / M4A / FLAC / AAC" : "支持 MP4 / MOV / MKV / WebM"} · 最大 ${uploadLimitLabel("media")} · 自动识别字幕并保留原声</span>
     <input type="file" id="source-file" accept="${isAudio ? "audio/*,.m4a" : "video/*"}">
   </label>`;
 }
@@ -485,6 +490,7 @@ function buildSummaryInner() {
       <div class="summary-row"><span>画面风格</span><b>${esc(tpl.name)}</b></div>
       <div class="summary-row"><span>本期模型</span><b>${esc(build.selectedPlanner ? plannerName(build.selectedPlanner) : (build.plannerTarget === "local" ? "本机模板" : providers[build.plannerTarget].name + " · 待选型号"))}</b></div>
       <div class="summary-row"><span>内容来源</span><b>${esc(sourceSummary)}</b></div>
+      <div class="summary-row"><span>增强选项</span><b>${[build.enableAudioFx ? "拟音+BGM" : "", build.keepFootage ? "保留实录" : ""].filter(Boolean).join(" · ") || "纯动画与原声"}</b></div>
     </div>
     <div class="flow-steps">
       <div class="flow-item"><span class="flow-dot">1</span><div><b>拆解全片，按风格编导</b><p>模型先读完整期，再把每镜的主体、动作和结果交给代码绘制。</p></div></div>
@@ -534,6 +540,19 @@ function compose() {
             ${build.template === "paper" && state.sample ? act("sample", "播放模板样片", "textlink", "", "play") : ""}
           </div>
           ${cards("pick-template", build.template)}
+        </div>
+        <div class="form-step">
+          <div class="step-heading"><h3><span class="step-num">04</span>声画增强选项</h3></div>
+          <div class="enhance-toggles">
+            <button type="button" class="enhance-btn ${build.enableAudioFx ? "on" : ""}" data-act="toggle-build-opt" data-value="enableAudioFx" aria-pressed="${Boolean(build.enableAudioFx)}">
+              <span class="enhance-head"><strong>Foley 拟音 + 轻快 BGM</strong><span class="enhance-pill">${build.enableAudioFx ? "已开启" : "未开启"}</span></span>
+              <small>切镜自动叠加纸艺拟音，并混入人声自动避让的轻快背景乐</small>
+            </button>
+            <button type="button" class="enhance-btn ${build.keepFootage ? "on" : ""}" data-act="toggle-build-opt" data-value="keepFootage" aria-pressed="${Boolean(build.keepFootage)}">
+              <span class="enhance-head"><strong>真实操作录屏片段保留</strong><span class="enhance-pill">${build.keepFootage ? "已开启" : "未开启"}</span></span>
+              <small>上传视频时，自动保留操作演示镜头的原片录屏并嵌入实证窗</small>
+            </button>
+          </div>
         </div>
         <fieldset class="sample-choice"><legend>小样取哪一段？</legend>
           <div>${[
@@ -1113,6 +1132,10 @@ function paintFilmActivity(f, offline = false) {
 }
 
 function reviewView() {
+  if (film.state === "output_deleting") {
+    return title(film.title, "本版文件尚未清理完毕。关闭占用文件的播放器后可继续删除。", link("library","返回项目列表","btn sm","back")) +
+      act("remove-output","删除成片","btn",film.id,"trash");
+  }
   const f = film, full = f.state === "complete", url = full ? f.fullUrl : f.sampleUrl, working = f.state.endsWith("_running");
   const width = f.width || (f.aspect === "16:9" ? 1280 : 720);
   const height = f.height || (f.aspect === "16:9" ? 720 : 1280);
@@ -1132,6 +1155,7 @@ function reviewView() {
 
   let primaryControls = "";
   let secondaryControls = "";
+  if (f.canDeleteOutput) secondaryControls += act("remove-output","删除成片","btn",f.id,"trash");
   if (f.hasLookboard) {
     secondaryControls+=`<a class="btn" href="/lookbook.html?film=${encodeURIComponent(f.id)}">查看分镜画面</a>`;
   }
@@ -1298,8 +1322,14 @@ async function render() {
 // 上传与交互事件处理
 // ==========================================================================
 
+function uploadLimitLabel(group) {
+  const bytes = state.uploadLimits[group];
+  return bytes >= 1e9 ? (bytes / 1e9) + " GB" : (bytes / 1e6) + " MB";
+}
+
 async function upload(file, kind) {
-  if (file.size > (kind === "image" ? 16000000 : 100000000)) throw Error("文件超过大小上限。");
+  const group = kind === "image" ? "image" : "media";
+  if (file.size > state.uploadLimits[group]) throw Error(`文件超过 ${uploadLimitLabel(group)} 上限。`);
   return api("/api/upload?" + new URLSearchParams({ kind, name: file.name }), null, {
     method: "POST",
     headers: { "X-Studio-Request": "1", "Content-Type": "application/octet-stream" },
@@ -1330,6 +1360,21 @@ async function handleSourceFile(file) {
 
 async function action(name, value, el) {
   if (name === "close") { closeModal(); return; }
+  if (name === "remove-output") {
+    const f = route()==="film/"+value ? film : state.films.find(item=>item.id===value);
+    if (!f?.canDeleteOutput) throw Error("成片状态已变化，请刷新项目列表。");
+    modal("删除这版成片？",`<div class="stack"><p><b>${esc(f.title)}</b> · ${aspectLabel(f.aspect)}${f.rev ? " · v"+esc(f.rev) : ""}</p><p class="small">将从磁盘永久删除本版完整视频、小样和渲染文件，并从项目列表移除。上传的原素材、草稿和其他版本会保留。</p><div class="actions">${act("close","保留成片","btn")}${act("confirm-remove-output","确认删除成片","btn proof-danger",value)}</div></div>`);
+    return;
+  }
+  if (name === "confirm-remove-output") {
+    const player = route()==="film/"+value && document.querySelector(".proof-video");
+    if (player) { player.pause(); player.removeAttribute("src"); player.load(); }
+    await api("/api/film/delete-output",{id:value,confirmed:true});
+    closeModal(); await refresh();
+    if (route()==="library") await render(); else go("library");
+    note("成片及本版生成文件已删除");
+    return;
+  }
   if (name === "remove-proof") {
     const f = state.films.find(item => item.id === value);
     if (!f?.deleteMode) throw Error("制作状态已变化，请刷新项目列表。");
@@ -1384,6 +1429,7 @@ async function action(name, value, el) {
   if (name === "start-template") { newBuild(currentIp, null, value); go("create"); return; }
   if (name === "pick-template") { captureBuild(); build.template = value; await render(); return; }
   if (name === "pick-build-ip") { captureBuild(); build.ip = value; await render(); return; }
+  if (name === "toggle-build-opt") { captureBuild(); build[value] = !build[value]; await render(); return; }
   if (name === "source") { captureBuild(); if (value !== build.source) build.media = null; build.source = value; await render(); return; }
   if (name === "use-example") {
     captureBuild();
@@ -1714,12 +1760,12 @@ document.addEventListener("toggle",e=>{
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 11) {
-      const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
-      if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
-        location.replace(upgraded + location.search + location.hash);
-        return;
-      }
+    const active = state.tests.find(item => item.id === "studio-server");
+    if (active?.apiVersion >= 12 && /^http:\/\/127\.0\.0\.1:\d+$/.test(active.url) && active.url !== location.origin) {
+      location.replace(active.url + location.search + location.hash);
+      return;
+    }
+    if ((state.apiVersion || 0) < 12) {
       throw Error("请双击项目里的「打开工作台.cmd」载入新版。");
     }
     await Promise.all(["/model-picker.js","/shot-motion.js","/paper-set.js","/paper-stage.js","/task-panel.js"].map(src => new Promise((resolve, reject) => {

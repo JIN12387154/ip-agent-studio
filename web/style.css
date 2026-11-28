@@ -1280,6 +1280,7 @@ img {
 }
 .project-list-item + .project-list-item { border-top: 1px solid var(--line); }
 .project-list-item > a { min-width: 0; flex: 1; }
+.list-delete-actions { display: flex; align-items: center; }
 .project-list-item b { overflow-wrap: anywhere; }
 .proof-delete {
   display: inline-flex;
@@ -1300,6 +1301,7 @@ img {
 .proof-delete .icon { width: 14px; height: 14px; }
 .btn.proof-danger { background: var(--err-ink); border-color: var(--err-ink); color: white; }
 @media (max-width: 540px) {
+  .list-delete-actions { flex-direction: column; gap: 4px; padding: 4px 0; }
   .project-list-item .list-row { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
   .project-list-item .list-right { padding-left: 46px; }
   .project-list-item .row-arrow { display: none; }
@@ -2986,6 +2988,67 @@ details[open] > summary::before {
 
 .stage audio {
   display: none;
+}
+
+.enhance-toggles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.enhance-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1.5px solid #cfd5c5;
+  background: #fbfaf4;
+  color: #1f332a;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.enhance-btn:hover {
+  border-color: #6b8f7c;
+  background: #f5f7ef;
+}
+.enhance-btn.on {
+  border-color: #214939;
+  background: #ebf3ec;
+  box-shadow: 0 0 0 1px #214939 inset;
+}
+.enhance-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.enhance-head strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+.enhance-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: #e3e7dc;
+  color: #516358;
+  flex: none;
+}
+.enhance-btn.on .enhance-pill {
+  background: #214939;
+  color: #ffffff;
+}
+.enhance-btn small {
+  font-size: 12px;
+  color: #55675c;
+  line-height: 1.45;
+}
+@media (max-width: 720px) {
+  .enhance-toggles { grid-template-columns: 1fr; }
 }
 
 /* ==========================================================================

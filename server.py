@@ -32,7 +32,8 @@ import director
 import video_survey
 
 WEB = s.APP / "web"
-API_VERSION = 11
+API_VERSION = 12
+UPLOAD_LIMITS = {"media": 1_000_000_000, "image": 16_000_000}
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -69,8 +70,8 @@ def get_state():
         assignments={j["id"]:j for j in jobs}
         outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","phase","updated")} |
                  {"state": films.visible_state(j,assignments.get(j.get("assignment"),{})),
-                  "deleteMode": sample_deletion.disposition(j)} for j in film_records
-                 if not j.get("sampleDeleted") or j.get("fullUrl")]
+                  "deleteMode": sample_deletion.disposition(j),"canDeleteOutput": films.can_delete_output(j)} for j in film_records
+                 if not j.get("sampleDeleted") or j.get("fullUrl") or j["state"]=="output_deleting"]
         # A deleted proof still owns its source draft. Do not list it as a new standalone project.
         removed_drafts={j["draft"] for j in film_records if j.get("sampleDeleted") and j.get("draft")}
         removed_drafts.difference_update(f["draft"] for f in outputs)
@@ -79,7 +80,7 @@ def get_state():
         return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
                 "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
                 "asr":WHISPER.is_file() and MODEL.is_file(), "example":s.SAMPLE_TEXT,
-                "agents":agents,"apiVersion":API_VERSION,"paperExtension":s.PAPER_ENGINE,
+                "agents":agents,"apiVersion":API_VERSION,"paperExtension":s.PAPER_ENGINE,"uploadLimits":UPLOAD_LIMITS,
                 "project":str(CONFIG_ROOT), "configs":{k:con.toml_block(k) if k=="codex" else client_config(k) for k in [*CONFIG,"other"]}}
 
 
@@ -710,7 +711,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"app":"ip-agent-studio-v02","apiVersion":API_VERSION,"root":str(s.APP),"data":str(s.DATA)})
             elif re.fullmatch(r"/api/film/[a-f0-9]{32}",path):
                 record=films.status(path.rsplit("/",1)[1])
-                if record.get("sampleDeleted") and not record.get("fullUrl"):
+                if record.get("outputDeleted"):
+                    raise ValueError("这版成片和生成文件已删除。")
+                if record.get("sampleDeleted") and not record.get("fullUrl") and record["state"]!="output_deleting":
                     raise ValueError("这版小样已删除。可从项目列表打开原草稿。")
                 self.send_json(record)
             elif re.fullmatch(r"/films/[a-f0-9]{32}/(sample|full)\.mp4",path):
@@ -723,6 +726,8 @@ class Handler(BaseHTTPRequestHandler):
             elif re.fullmatch(r"/api/film/[a-f0-9]{32}/look",path):
                 with s.database() as db:
                     film=s.read(db,"film",path.split("/")[3])
+                    if film.get("outputDeleted") or film["state"]=="output_deleting":
+                        raise ValueError("这版成片已移除。")
                     draft=s.read(db,"draft",film["draft"]) if film["state"]=="look_review" else film.get("snapshot",{})
                     if not draft.get("director",{}).get("art"):
                         raise ValueError("这版尚未交回审美校样。")
@@ -756,12 +761,14 @@ class Handler(BaseHTTPRequestHandler):
         name = s.string(query.get("name",[""])[0],"素材名",240)
         ext = Path(name).suffix.lower()
         if kind=="image":
-            if length>16_000_000:
+            if length>UPLOAD_LIMITS["image"]:
                 raise ValueError("角色图片上限为 16 MB。")
             return {"url":s.normalize_image(io.BytesIO(self.rfile.read(length)))}
         allowed = [".wav",".mp3",".m4a",".ogg",".aac",".flac",".webm",".opus"] if kind=="audio" else [".mp4",".mov",".mkv",".webm",".m4v"]
-        if ext not in allowed or not 0<length<=100_000_000:
-            raise ValueError("请选择支持的音视频文件，最大 100 MB。")
+        if length>UPLOAD_LIMITS["media"]:
+            raise ValueError("每个录音或视频文件最大 1 GB。")
+        if ext not in allowed:
+            raise ValueError("请选择支持的音视频文件格式。")
         key = s.uid()
         dst = s.MEDIA/(key+ext)
         try:
@@ -795,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         try:
             length = int(self.headers.get("Content-Length","0"))
-            if not 0<length<=100_000_000:
+            if length<=0:
                 raise ValueError("请求大小超出范围。")
             if url.path=="/api/upload":
                 result=self.upload(parse_qs(url.query),length)
@@ -809,7 +816,7 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/connect":lambda d:con.auto(CONFIG_ROOT,run_probe,ark),"/api/model-api":con.save_api,
                     "/api/film/start":start_film,"/api/film/approve":films.approve,"/api/film/accept-look":films.accept_look,
                     "/api/film/retry":lambda d:films.retry(d,asr,dispatch),"/api/film/auto-plan":resume_sample_automation,
-                    "/api/film/delete-sample":sample_deletion.delete_sample,
+                    "/api/film/delete-sample":sample_deletion.delete_sample,"/api/film/delete-output":sample_deletion.delete_output,
                     "/api/series":s.make_series, "/api/queue":dispatch, "/api/retry":retry_job, "/api/ark":set_ark,
                     "/api/character/start":start_character, "/api/task/cancel":s.cancel_job,
                     "/api/task/claim":lambda d:character_jobs.claim(d.get("id"),d.get("retry") is True,d.get("client") is True),
@@ -867,12 +874,14 @@ def main(open_browser=False,port=0):
         except (OSError,ValueError,KeyError):
             pass
     try:
-        httpd=StudioServer(("127.0.0.1",port or previous_port or 0),Handler)
+        # A live older server can still be finishing a render on its port.
+        httpd=StudioServer(("127.0.0.1",port or (0 if previous_alive else previous_port) or 0),Handler)
     except OSError:
         if port or not previous_port:
             raise
         httpd=StudioServer(("127.0.0.1",0),Handler)
     films.recover(pending_only=previous_alive)
+    sample_deletion.resume_output_cleanup()
     if not previous_alive:
         with s.database() as db:
             for job in s.rows(db,"job"):
