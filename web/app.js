@@ -164,7 +164,7 @@ function allProjects() {
         title: d.title,
         url: "draft/" + d.id,
         aspect: d.aspect,
-        statusText: "草稿 · 可制小样",
+        statusText: "草稿 · 未制作小样",
         tone: "idle",
         time: d.updated
       });
@@ -1334,7 +1334,7 @@ async function action(name, value, el) {
     const f = state.films.find(item => item.id === value);
     if (!f?.deleteMode) throw Error("制作状态已变化，请刷新项目列表。");
     const effects = f.deleteMode === "cancel" ? "将同时取消这次分镜委托。" : f.deleteMode === "stop" ? "确认后会立即移出小样列表，后台释放文件后自动清理。" : "";
-    const keep = f.state === "complete" ? "完整成片、草稿和原素材会保留。" : "草稿和原素材会保留，可以重新制作。";
+    const keep = f.state === "complete" ? "删除后，列表里仍可打开完整成片。" : "这版会从项目列表消失。原素材和草稿保存在本机。";
     modal("删除这版小样？",`<div class="stack"><p><b>${esc(f.title)}</b> · ${aspectLabel(f.aspect)} · ${timestamp(f.updated)}</p><p class="small">${effects}${keep}</p><div class="actions">${act("close","保留小样","btn")}${act("confirm-remove-proof","确认删除","btn proof-danger",f.id+"|"+f.deleteMode)}</div></div>`);
     return;
   }
@@ -1714,7 +1714,7 @@ document.addEventListener("toggle",e=>{
 async function boot() {
   try {
     await refresh();
-    if ((state.apiVersion || 0) < 10) {
+    if ((state.apiVersion || 0) < 11) {
       const upgraded = state.tests.find(item => item.id === "studio-server")?.url;
       if (/^http:\/\/127\.0\.0\.1:\d+$/.test(upgraded) && upgraded !== location.origin) {
         location.replace(upgraded + location.search + location.hash);

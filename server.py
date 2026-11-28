@@ -32,7 +32,7 @@ import director
 import video_survey
 
 WEB = s.APP / "web"
-API_VERSION = 10
+API_VERSION = 11
 CONFIG_ROOT = Path(os.environ.get("IP_STUDIO_CONFIG_DIR", s.APP))
 CONFIG = con.CLIENTS
 SAMPLE = WEB / "assets/paper-workshop.mp4"
@@ -63,14 +63,19 @@ def get_state():
         info["planMode"]=production_mode(target)
         info["autoCharacter"]=character_jobs.available(target)
     with s.database() as db:
-        drafts = [{k:d[k] for k in ("id","ip","title","template","aspect","series","updated","rev","by")} | {"count":len(d["shots"])}
-                  for d in s.rows(db,"draft")]
+        db.execute("BEGIN")
+        film_records=s.rows(db,"film")
         jobs = s.job_list(db)
         assignments={j["id"]:j for j in jobs}
         outputs=[{k:j.get(k) for k in ("id","draft","rev","title","aspect","phase","updated")} |
                  {"state": films.visible_state(j,assignments.get(j.get("assignment"),{})),
-                  "deleteMode": sample_deletion.disposition(j)} for j in s.rows(db,"film")
+                  "deleteMode": sample_deletion.disposition(j)} for j in film_records
                  if not j.get("sampleDeleted") or j.get("fullUrl")]
+        # A deleted proof still owns its source draft. Do not list it as a new standalone project.
+        removed_drafts={j["draft"] for j in film_records if j.get("sampleDeleted") and j.get("draft")}
+        removed_drafts.difference_update(f["draft"] for f in outputs)
+        drafts = [{k:d[k] for k in ("id","ip","title","template","aspect","series","updated","rev","by")} | {"count":len(d["shots"])}
+                  for d in s.rows(db,"draft") if d["id"] not in removed_drafts]
         return {"ips":s.rows(db,"ip"),"series":s.rows(db,"series"),"drafts":drafts,"films":outputs,"templates":s.TEMPLATES,"jobs":jobs,
                 "receipts":s.rows(db,"receipt"), "tests":s.rows(db,"test"), "sample":SAMPLE.is_file(),
                 "asr":WHISPER.is_file() and MODEL.is_file(), "example":s.SAMPLE_TEXT,

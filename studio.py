@@ -203,8 +203,13 @@ def check_sample(film):
 def create_draft(data,film_id=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        if film_id:
-            check_sample(read(db,"film",film_id))
+        film = read(db, "film", film_id) if film_id else None
+        if film is not None:
+            check_sample(film)
+            if film.get("draft"):
+                existing = read(db, "draft", film["draft"])
+                check_rev(existing, film["rev"])
+                return existing
         ip = read(db, "ip", data.get("ip"))
         template = enum(data.get("template"), [t["id"] for t in TEMPLATES], "模板")
         aspect = enum(data.get("aspect", "9:16"), ["9:16", "16:9"], "画幅")
@@ -234,7 +239,11 @@ def create_draft(data,film_id=None):
         draft = {"id": uid(), "ip": ip["id"], "host": ip, "title": string(data.get("title"), "作品标题", 90),
                  "template": template, "aspect": aspect, "source": source, "media": media, "shots": cues,
                  "series": series, "rev": 1, "updated": time.time(), "by": "本地素材拆分", "timed": source != "text"}
-        return put(db, "draft", draft)
+        put(db, "draft", draft)
+        if film is not None:
+            film.update(draft=draft["id"], rev=draft["rev"])
+            put(db, "film", film)
+        return draft
 
 
 def edit_shot(draft, data):

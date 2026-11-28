@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import films
 import sample_deletion
+import server
 import studio
 
 
@@ -41,6 +42,25 @@ class SampleDeletionTests(unittest.TestCase):
 
     def delete(self, mode="sample", confirmed=True):
         return sample_deletion.delete_sample({"id":self.key,"confirmed":confirmed,"mode":mode})
+
+    def test_deleted_last_version_does_not_reappear_as_a_draft(self):
+        draft = {"id":"source-draft", "title":"同名项目", "rev":2, "ip":"xiaojing",
+                 "template":"paper", "aspect":"16:9", "series":"", "updated":1, "by":"本机", "shots":[]}
+        self.put("draft", draft)
+        self.put("draft", {**draft, "id":"independent"})
+        self.put("film", self.film)
+        self.delete()
+        state = server.get_state()
+        self.assertEqual([d["id"] for d in state["drafts"]], ["independent"])
+        self.assertEqual(state["films"], [])
+        self.assertEqual(self.read("draft", draft["id"]), draft)
+
+        # A sibling version still belongs in the library, even when only its full video remains.
+        sibling = {**self.film, "id":studio.uid(), "sampleDeleted":True, "state":"complete", "fullUrl":"/full"}
+        self.put("film", sibling)
+        state = server.get_state()
+        self.assertEqual([f["id"] for f in state["films"]], [sibling["id"]])
+        self.assertEqual({d["id"] for d in state["drafts"]}, {"source-draft","independent"})
 
     def test_only_target_proof_removed_and_retries_idempotent(self):
         with self.assertRaises(ValueError):
